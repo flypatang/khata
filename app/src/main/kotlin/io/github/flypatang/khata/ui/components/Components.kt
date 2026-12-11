@@ -11,6 +11,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -127,7 +129,9 @@ fun DateField(label: String, epochDay: Long, onChange: (Long) -> Unit, modifier:
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .clickable { showPicker = true },
+                // The overlay covers the field, so it has to carry the field's meaning for TalkBack.
+                .semantics { contentDescription = "$label: ${formatDate(epochDay)}" }
+                .clickable(onClickLabel = "Change date") { showPicker = true },
         )
     }
 

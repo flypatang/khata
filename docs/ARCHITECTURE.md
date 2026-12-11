@@ -30,7 +30,7 @@ Base package: `io.github.flypatang.khata` (app), `io.github.flypatang.khata.core
 ## `:core`
 
 The data model is in `core/model/Models.kt` and the backup target interface and exceptions are in
-`core/backup/BackupTarget.kt`. Both already exist; read them first and do not change them.
+`core/backup/BackupTarget.kt`.
 
 ### `core.money`
 
@@ -116,8 +116,8 @@ object Recurrence {
     /** Every occurrence from rule.nextDateEpochDay up to and including [todayEpochDay] (and not
      *  after rule.endDateEpochDay), at most [limit] of them. nextDateEpochDay is the first
      *  occurrence not returned. finished is true when that is past endDateEpochDay.
-     *  Monthly steps are computed from the rule's start date times n, so a rule on the 31st does
-     *  not drift to the 28th for ever after February. */
+     *  Monthly and yearly steps aim for rule.anchorDayOfMonth, so a rule on the 31st returns to
+     *  the 31st after February. Never throws: an out-of-range rule is reported as finished. */
     fun due(rule: RecurringRecord, todayEpochDay: Long, limit: Int = 366): DueResult
 }
 ```
@@ -153,6 +153,7 @@ object BackupCrypto {
 
 object BackupCodec {
     const val EXTENSION = ".khata"
+    const val MAX_BACKUP_BYTES = 128L * 1024 * 1024   // downloads and picked files larger than this are refused
     /** JSON with ignoreUnknownKeys = true and encodeDefaults = true. */
     fun encode(snapshot: Snapshot, passphrase: CharArray, iterations: Int = BackupCrypto.DEFAULT_ITERATIONS): ByteArray
     /** @throws BackupFormatException also when the JSON is malformed, the gunzipped size exceeds
@@ -160,20 +161,23 @@ object BackupCodec {
     fun decode(blob: ByteArray, passphrase: CharArray): Snapshot
     /** "khata-20261211-193000.khata", in UTC, so names sort by time. */
     fun fileName(epochMillis: Long): String
-    /** True only for exactly the shape fileName produces. */
+    /** True only for exactly the shape fileName produces, with a real calendar date and time. */
     fun isBackupFileName(name: String): Boolean
 }
 
 object Retention {
     /** The backup files to delete so that only the [keep] newest remain. Names that are not
      *  backup file names are never returned. keep < 1 is treated as 1. */
-    fun selectForDeletion(names: List<String>, keep: Int): List<String>
+    /** When [nowMillis] is given, names dated more than 24 h after it are ignored: never deleted
+     *  and not counted, so a future-dated file cannot push real backups out. */
+    fun selectForDeletion(names: List<String>, keep: Int, nowMillis: Long? = null): List<String>
 }
 
 data class BackupOutcome(val fileName: String, val sizeBytes: Int, val deleted: List<String>)
 
 object BackupRunner {
-    /** prepare, upload, confirm the name is in list(), then delete what Retention selects.
+    /** prepare, upload, confirm the name is in list() and (when the target reports one) that the
+     *  stored size matches, then delete what Retention selects.
      *  A failed delete of an old file does not fail the backup.
      *  @throws BackupTargetException if the upload cannot be confirmed */
     fun run(target: BackupTarget, snapshot: Snapshot, passphrase: CharArray,
@@ -183,7 +187,8 @@ object BackupRunner {
 object WebDavUrlPolicy {
     /** null when the URL is acceptable, otherwise a message for the user. https is always fine.
      *  http is accepted only when [allowInsecureLan] and the host is "localhost" or an IPv4
-     *  literal in 10/8, 172.16/12, 192.168/16 or 127/8. Anything else (other schemes, no host,
+     *  literal in 10/8, 172.16/12, 192.168/16 or 127/8 (no leading zeros: libc reads those as
+     *  octal). Anything else (other schemes, no host,
      *  embedded user:password@) is refused. */
     fun validate(url: String, allowInsecureLan: Boolean): String?
 }
@@ -192,7 +197,8 @@ object WebDavUrlPolicy {
  *  Sends HTTP Basic credentials preemptively. Never follows a redirect to another host and never
  *  sends credentials after an https -> http redirect (configure the client it is given:
  *  followSslRedirects(false), and a new client built from the given one). */
-class WebDavTarget(client: OkHttpClient, baseUrl: String, username: String, password: String) : BackupTarget
+class WebDavTarget(client: OkHttpClient, baseUrl: String, username: String, password: String,
+                   allowInsecureLan: Boolean = false) : BackupTarget   // validates baseUrl with WebDavUrlPolicy
 ```
 
 `WebDavTarget` details:
@@ -208,7 +214,10 @@ class WebDavTarget(client: OkHttpClient, baseUrl: String, username: String, pass
 - `upload()`: `PUT` to `<name>.part`, then `MOVE` with `Destination:` and `Overwrite: T` to the
   final name, so a dropped connection never leaves a truncated file under a backup name. If MOVE
   answers 405 or 501, fall back to a direct `PUT` and delete the `.part` file.
-- `download()`: `GET`. `delete()`: `DELETE`; 404 is success.
+- `download()`: `GET`. `delete()`: `DELETE`; 404 is success. `sizeOf()`: `PROPFIND` Depth 0 for
+  `getcontentlength`.
+- Response bodies are read with a cap (4 MiB for listings, `MAX_BACKUP_BYTES` for downloads).
+- Only direct children of the folder are listed.
 - File names are percent-encoded as a single path segment. Any name containing `/`, `\` or equal to
   `.` or `..` is refused with `BackupTargetException`.
 - Every non-success status becomes a `BackupTargetException` with the method, the status code and
@@ -319,7 +328,8 @@ Keystore-wrapped form and is never written to a backup, a log or the database.
 /** A SAF document tree as a BackupTarget (androidx.documentfile). MIME type application/octet-stream. */
 class SafFolderTarget(context: Context, treeUri: Uri) : BackupTarget
 
-data class BackupReport(val ok: Boolean, val message: String)
+/** retriable: a destination failed while being talked to, as opposed to a configuration problem. */
+data class BackupReport(val ok: Boolean, val message: String, val retriable: Boolean = false)
 
 class BackupManager(context: Context, repository: Repository, settingsStore: SettingsStore, secretStore: SecretStore) {
     /** The targets switched on in settings, each with a label ("Folder", "WebDAV"). The WebDAV
@@ -336,8 +346,9 @@ class BackupManager(context: Context, repository: Repository, settingsStore: Set
 }
 ```
 
-`BackupWorker` is a `CoroutineWorker` that calls `backupNow()` and returns `Result.retry()` on
-failure (at most 3 attempts) and `Result.success()` otherwise. `BackupScheduler.apply(context,
+`BackupWorker` is a `CoroutineWorker` that calls `backupNow()` and returns `Result.success()` when
+it worked, `Result.retry()` for a retriable failure (at most 3 attempts) and `Result.failure()`
+otherwise. `BackupScheduler.apply(context,
 settings)` enqueues it as unique periodic work `"khata-backup"` with `ExistingPeriodicWorkPolicy.UPDATE`
 every `backupIntervalHours`, requiring a connected network only when a WebDAV URL is set, and
 cancels the work when backups are off. It is called on app start and whenever backup settings change.
@@ -373,7 +384,7 @@ Bottom bar destinations: **Home**, **Transactions**, **Budgets**, **Reports**, *
   last backup status, "Restore" (pick a target, pick a backup, type the passphrase, confirm that
   current data will be replaced).
 
-App lock: when on, `MainActivity` shows a lock screen and a `BiometricPrompt`
+App lock: when on, `MainActivity` shows a lock screen in place of the app content and a `BiometricPrompt`
 (`BIOMETRIC_WEAK or DEVICE_CREDENTIAL`) on cold start and after the app has been in the
 background for more than 60 seconds. `FLAG_SECURE` is always set, so the app does not appear in
 screenshots or the recent-apps thumbnail.

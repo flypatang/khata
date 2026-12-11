@@ -256,8 +256,18 @@ class WebDavTarget(
     private fun secureDocumentBuilder(): DocumentBuilder {
         val factory = DocumentBuilderFactory.newInstance()
         factory.isNamespaceAware = true
-        factory.isXIncludeAware = false
-        factory.isExpandEntityReferences = false
+        // Android's DocumentBuilderFactory throws UnsupportedOperationException from the XInclude
+        // setter. The DOCTYPE pre-check in parseXml is the guard that never depends on the parser.
+        try {
+            factory.isXIncludeAware = false
+        } catch (e: UnsupportedOperationException) {
+            // XInclude is not implemented by this parser, so it is already off.
+        }
+        try {
+            factory.isExpandEntityReferences = false
+        } catch (e: UnsupportedOperationException) {
+            // Not configurable on this parser.
+        }
         // Android's parser does not know every feature, so each one is best effort.
         val features = listOf(
             "http://apache.org/xml/features/disallow-doctype-decl" to true,
@@ -272,12 +282,16 @@ class WebDavTarget(
                 // Feature not supported by this parser.
             } catch (e: IllegalArgumentException) {
                 // Feature not supported by this parser.
+            } catch (e: UnsupportedOperationException) {
+                // Feature not supported by this parser.
             }
         }
         for (attribute in listOf(XMLConstants.ACCESS_EXTERNAL_DTD, XMLConstants.ACCESS_EXTERNAL_SCHEMA)) {
             try {
                 factory.setAttribute(attribute, "")
             } catch (e: IllegalArgumentException) {
+                // Attribute not supported by this parser.
+            } catch (e: UnsupportedOperationException) {
                 // Attribute not supported by this parser.
             }
         }
