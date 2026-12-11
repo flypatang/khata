@@ -9,10 +9,13 @@ import io.github.flypatang.khata.core.report.Reports
 import io.github.flypatang.khata.data.Repository
 import io.github.flypatang.khata.data.Settings
 import io.github.flypatang.khata.data.SettingsStore
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.YearMonth
 
@@ -40,15 +43,28 @@ class BudgetsViewModel(
     settingsStore: SettingsStore,
 ) : ViewModel() {
 
-    private val month: YearMonth = YearMonth.now()
+    /** The current month. Ticks over on its own (see init) so a long-lived ViewModel does not show a stale month. */
+    private val month = MutableStateFlow(YearMonth.now())
+
+    init {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(60_000)
+                month.value = YearMonth.now()
+            }
+        }
+    }
 
     val state: StateFlow<BudgetsUiState> = combine(
         repository.transactions,
         repository.categories,
         repository.budgets,
         settingsStore.settings,
-    ) { transactions, categories, budgets, settings ->
-        val summary = Reports.monthSummary(transactions, month)
+        month,
+    ) { transactions, categories, budgets, settings, _ ->
+        // Recomputed on every emission, so a re-emission after midnight picks up the new month.
+        val currentMonth = YearMonth.now()
+        val summary = Reports.monthSummary(transactions, currentMonth)
         val budgetByCategory = budgets.associateBy { it.categoryId }
         // Categories with a budget first; the stable sort keeps the repository order otherwise.
         val rows = categories
@@ -64,7 +80,7 @@ class BudgetsViewModel(
         val budgeted = rows.filter { it.budget != null }
         BudgetsUiState(
             settings = settings,
-            month = month,
+            month = currentMonth,
             rows = rows,
             totalBudgetedMinor = budgeted.sumOf { it.budget?.amountMinor ?: 0L },
             totalSpentMinor = budgeted.sumOf { it.spentMinor },
@@ -72,7 +88,7 @@ class BudgetsViewModel(
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        BudgetsUiState(month = month),
+        BudgetsUiState(month = YearMonth.now()),
     )
 
     /** amountMinor <= 0 removes the budget. */

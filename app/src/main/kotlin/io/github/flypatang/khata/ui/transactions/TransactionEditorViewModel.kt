@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import kotlin.coroutines.cancellation.CancellationException
 
 /** Placeholder shown first in the category dropdown; id 0 means "no category". */
 val NO_CATEGORY = CategoryRecord(id = 0, name = "None", kind = CategoryKind.EXPENSE)
@@ -35,6 +36,8 @@ data class EditorDraft(
     val payee: String = "",
     val note: String = "",
     val error: String? = null,
+    /** Set while a save or delete is in flight; cleared only if it fails. */
+    val saving: Boolean = false,
 )
 
 data class EditorUiState(
@@ -50,7 +53,10 @@ data class EditorUiState(
     val payee: String = "",
     val note: String = "",
     val error: String? = null,
+    val saving: Boolean = false,
     val canSave: Boolean = false,
+    /** A transfer needs two non-archived accounts; shown as a hint when there are fewer. */
+    val transferNeedsSecondAccount: Boolean = false,
     val accountOptions: List<AccountRecord> = emptyList(),
     val toAccountOptions: List<AccountRecord> = emptyList(),
     val categoryOptions: List<CategoryRecord> = emptyList(),
@@ -73,8 +79,12 @@ class TransactionEditorViewModel(
         val accountId = d.accountId ?: active.firstOrNull()?.id
         val accountOptions = active + accounts.filter { it.id == accountId && it.archived }
 
+        // A To account that is missing or equal to the From account falls back to the first other account,
+        // so the dropdown never shows blank while holding a stale id.
         val toAccountId = if (d.type == TxType.TRANSFER) {
-            d.toAccountId ?: active.firstOrNull { it.id != accountId }?.id
+            d.toAccountId
+                ?.takeIf { id -> id != accountId && accounts.any { it.id == id } }
+                ?: active.firstOrNull { it.id != accountId }?.id
         } else {
             null
         }
@@ -107,7 +117,9 @@ class TransactionEditorViewModel(
             payee = d.payee,
             note = d.note,
             error = d.error,
-            canSave = d.loaded && amount != null && accountId != null && transferOk,
+            saving = d.saving,
+            transferNeedsSecondAccount = d.type == TxType.TRANSFER && active.size < 2,
+            canSave = d.loaded && !d.saving && amount != null && accountId != null && transferOk,
             accountOptions = accountOptions,
             toAccountOptions = toAccountOptions,
             categoryOptions = categoryOptions,
@@ -142,7 +154,14 @@ class TransactionEditorViewModel(
 
     fun setType(type: TxType) = draft.update { it.copy(type = type, error = null) }
     fun setAmount(text: String) = draft.update { it.copy(amountText = text, error = null) }
-    fun setAccount(id: Long) = draft.update { it.copy(accountId = id, error = null) }
+    fun setAccount(id: Long) = draft.update {
+        // Picking the From account that is already the To account clears To; state then picks the first other one.
+        it.copy(
+            accountId = id,
+            toAccountId = it.toAccountId.takeIf { to -> to != id },
+            error = null,
+        )
+    }
     fun setToAccount(id: Long) = draft.update { it.copy(toAccountId = id, error = null) }
     fun setCategory(id: Long?) = draft.update { it.copy(categoryId = id, error = null) }
     fun setDate(epochDay: Long) = draft.update { it.copy(dateEpochDay = epochDay, error = null) }
@@ -151,10 +170,13 @@ class TransactionEditorViewModel(
 
     /** Saves and calls [onDone]; a refused record stays on screen with its message. */
     fun save(onDone: () -> Unit) {
+        // Checked against the draft, which updates synchronously, so a second tap before the UI recomposes is ignored.
+        if (draft.value.saving) return
         val s = state.value
         val amount = s.amountMinor ?: return
         val accountId = s.accountId ?: return
         if (!s.canSave) return
+        draft.update { it.copy(saving = true, error = null) }
         viewModelScope.launch {
             try {
                 repository.saveTransaction(
@@ -170,16 +192,28 @@ class TransactionEditorViewModel(
                         note = s.note.trim(),
                     ),
                 )
-                onDone()
             } catch (e: IllegalArgumentException) {
-                draft.update { it.copy(error = e.message ?: "This transaction cannot be saved") }
+                // A refused record stays on screen with its message; only this path re-enables the form.
+                draft.update {
+                    it.copy(saving = false, error = e.message ?: "This transaction cannot be saved")
+                }
+                return@launch
             }
+            onDone()
         }
     }
 
     fun delete(onDone: () -> Unit) {
+        if (draft.value.saving) return
+        draft.update { it.copy(saving = true, error = null) }
         viewModelScope.launch {
-            repository.deleteTransaction(transactionId)
+            try {
+                repository.deleteTransaction(transactionId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                draft.update { it.copy(saving = false, error = "This transaction could not be deleted") }
+                return@launch
+            }
             onDone()
         }
     }

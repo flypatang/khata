@@ -17,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.flypatang.khata.ui.components.EmptyState
 import io.github.flypatang.khata.ui.components.SectionHeader
@@ -31,6 +32,11 @@ fun HomeScreen(onAddTransaction: () -> Unit, onOpenTransaction: (Long) -> Unit) 
     val vm = khataViewModel { c -> HomeViewModel(c) }
     val state by vm.state.collectAsStateWithLifecycle()
     val settings = state.settings
+
+    LifecycleResumeEffect(Unit) {
+        vm.refreshClock()
+        onPauseOrDispose { }
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
@@ -83,7 +89,7 @@ fun HomeScreen(onAddTransaction: () -> Unit, onOpenTransaction: (Long) -> Unit) 
             if (state.accounts.isEmpty()) {
                 item { EmptyState("No accounts yet. Add one in Settings.") }
             }
-            items(state.accounts, key = { it.account.id }) { row ->
+            items(state.accounts, key = { "account-${it.account.id}" }) { row ->
                 ListItem(
                     headlineContent = { Text(row.account.name) },
                     trailingContent = { Text(formatMoney(row.balanceMinor, settings)) },
@@ -94,7 +100,7 @@ fun HomeScreen(onAddTransaction: () -> Unit, onOpenTransaction: (Long) -> Unit) 
             if (state.recent.isEmpty()) {
                 item { EmptyState("No transactions yet. Tap + to add one.") }
             }
-            items(state.recent, key = { it.id }) { tx ->
+            items(state.recent, key = { "tx-${it.id}" }) { tx ->
                 TransactionRow(
                     tx = tx,
                     accounts = state.accountsById,

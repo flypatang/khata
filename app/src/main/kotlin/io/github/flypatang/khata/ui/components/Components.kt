@@ -52,6 +52,7 @@ fun AmountField(
     label: String,
     modifier: Modifier = Modifier,
     isError: Boolean = false,
+    allowNegative: Boolean = false,
 ) {
     OutlinedTextField(
         value = value,
@@ -59,7 +60,10 @@ fun AmountField(
         label = { Text(label) },
         singleLine = true,
         isError = isError,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        // Decimal keyboards have no '-' key; Text is the only option that lets it be typed.
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (allowNegative) KeyboardType.Text else KeyboardType.Decimal,
+        ),
         modifier = modifier.fillMaxWidth(),
     )
 }

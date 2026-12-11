@@ -2,6 +2,7 @@ package io.github.flypatang.khata.ui.transactions
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
@@ -59,6 +60,7 @@ fun TransactionEditorScreen(transactionId: Long, onDone: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -123,6 +125,14 @@ fun TransactionEditorScreen(transactionId: Long, onDone: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            if (s.transferNeedsSecondAccount) {
+                Text(
+                    "Add a second account to record transfers",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             s.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
             Button(
@@ -134,6 +144,7 @@ fun TransactionEditorScreen(transactionId: Long, onDone: () -> Unit) {
             if (!s.isNew) {
                 TextButton(
                     onClick = { confirmDelete = true },
+                    enabled = !s.saving,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth(),
                 ) {

@@ -39,20 +39,22 @@ import io.github.flypatang.khata.core.csv.TransactionCsv
 import io.github.flypatang.khata.data.Repository
 import io.github.flypatang.khata.data.Settings
 import io.github.flypatang.khata.data.SettingsStore
+import io.github.flypatang.khata.ui.components.ConfirmDialog
 import io.github.flypatang.khata.ui.components.DropdownField
 import io.github.flypatang.khata.ui.components.SectionHeader
 import io.github.flypatang.khata.ui.khataViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.IOException
 
 private const val CSV_EXPORT_NAME = "khata-transactions.csv"
 private val CSV_IMPORT_TYPES = arrayOf("text/*", "application/csv", "application/vnd.ms-excel", "*/*")
@@ -76,6 +78,11 @@ class SettingsViewModel(
         combine(settingsStore.settings, status, pendingImport) { settings, text, pending ->
             SettingsUiState(settings, text, pending)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsUiState())
+
+    /** Changing the decimal places re-scales existing amounts, so the currency dialog warns when true. */
+    val hasTransactions: StateFlow<Boolean> =
+        repository.transactions.map { it.isNotEmpty() }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     fun setAppLock(on: Boolean) {
         viewModelScope.launch { settingsStore.update { it.copy(appLock = on) } }
@@ -104,8 +111,10 @@ class SettingsViewModel(
                 } else {
                     "Could not open the chosen file for writing."
                 }
-            } catch (e: IOException) {
-                status.value = "Export failed. Try a different location."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status.value = "Export failed."
             }
         }
     }
@@ -125,7 +134,9 @@ class SettingsViewModel(
                 } else {
                     pendingImport.value = result
                 }
-            } catch (e: IOException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 status.value = "Could not read the file."
             }
         }
@@ -134,12 +145,17 @@ class SettingsViewModel(
     fun confirmImport() {
         val pending = pendingImport.value ?: return
         pendingImport.value = null
+        status.value = "Importing..."
         viewModelScope.launch {
             try {
                 val added = repository.importCsv(pending.rows)
                 status.value = "Imported $added transactions."
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: IllegalArgumentException) {
                 status.value = "Import failed: ${e.message}"
+            } catch (e: Exception) {
+                status.value = "Import failed."
             }
         }
     }
@@ -171,6 +187,7 @@ fun SettingsScreen(onOpen: (String) -> Unit) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val settings = state.settings
     val context = LocalContext.current
+    val hasTransactions by vm.hasTransactions.collectAsStateWithLifecycle()
     var showCurrency by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -262,6 +279,7 @@ fun SettingsScreen(onOpen: (String) -> Unit) {
     if (showCurrency) {
         CurrencyDialog(
             current = settings,
+            hasTransactions = hasTransactions,
             onSave = { symbol, digits ->
                 vm.setCurrency(symbol, digits)
                 showCurrency = false
@@ -310,9 +328,15 @@ private fun SettingsRow(
 }
 
 @Composable
-private fun CurrencyDialog(current: Settings, onSave: (String, Int) -> Unit, onDismiss: () -> Unit) {
+private fun CurrencyDialog(
+    current: Settings,
+    hasTransactions: Boolean,
+    onSave: (String, Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
     var symbol by remember { mutableStateOf(current.currencySymbol) }
     var digits by remember { mutableStateOf(current.fractionDigits) }
+    var confirmDigits by remember { mutableStateOf(false) }
     val trimmed = symbol.trim()
     val symbolOk = trimmed.isNotEmpty() && trimmed.length <= 4
 
@@ -320,7 +344,7 @@ private fun CurrencyDialog(current: Settings, onSave: (String, Int) -> Unit, onD
         onDismissRequest = onDismiss,
         title = { Text("Currency") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = symbol,
                     onValueChange = { symbol = it },
@@ -346,10 +370,33 @@ private fun CurrencyDialog(current: Settings, onSave: (String, Int) -> Unit, onD
             }
         },
         confirmButton = {
-            TextButton(enabled = symbolOk, onClick = { onSave(trimmed, digits) }) { Text("Save") }
+            TextButton(
+                enabled = symbolOk,
+                onClick = {
+                    if (hasTransactions && digits != current.fractionDigits) {
+                        confirmDigits = true
+                    } else {
+                        onSave(trimmed, digits)
+                    }
+                },
+            ) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    if (confirmDigits) {
+        ConfirmDialog(
+            title = "Change decimal places?",
+            text = "Existing amounts are not converted. An amount shown as 12.50 would become 1,250 " +
+                "with no decimal places.",
+            confirmLabel = "Change",
+            onConfirm = {
+                confirmDigits = false
+                onSave(trimmed, digits)
+            },
+            onDismiss = { confirmDigits = false },
+        )
+    }
 }

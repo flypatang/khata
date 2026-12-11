@@ -8,6 +8,7 @@ import io.github.flypatang.khata.core.model.CategoryRecord
 import io.github.flypatang.khata.core.model.TransactionRecord
 import io.github.flypatang.khata.core.report.Reports
 import io.github.flypatang.khata.data.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -29,15 +30,23 @@ data class HomeUiState(
 )
 
 class HomeViewModel(container: AppContainer) : ViewModel() {
+    /** The current month; the screen calls [refreshClock] on resume so it never goes stale. */
+    private val clock = MutableStateFlow(YearMonth.now())
+
+    fun refreshClock() {
+        clock.value = YearMonth.now()
+    }
+
     val state: StateFlow<HomeUiState> = combine(
         container.repository.accounts,
         container.repository.categories,
         container.repository.transactions,
         container.settingsStore.settings,
-    ) { accounts, categories, transactions, settings ->
+        clock,
+    ) { accounts, categories, transactions, settings, month ->
         val balances = Reports.balances(accounts, transactions)
         val active = accounts.filter { !it.archived }
-        val thisMonth = Reports.monthSummary(transactions, YearMonth.now())
+        val thisMonth = Reports.monthSummary(transactions, month)
         HomeUiState(
             settings = settings,
             totalMinor = active.sumOf { balances[it.id] ?: 0L },

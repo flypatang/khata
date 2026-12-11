@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -54,6 +57,7 @@ import io.github.flypatang.khata.ui.components.EmptyState
 import io.github.flypatang.khata.ui.components.SectionHeader
 import io.github.flypatang.khata.ui.components.SubScreen
 import io.github.flypatang.khata.ui.khataViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -75,14 +79,33 @@ class CategoriesViewModel(
             CategoriesUiState(categories, settings)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CategoriesUiState())
 
+    private val _saving = MutableStateFlow(false)
+
+    /** True while a save or delete is running; further calls are ignored. */
+    val saving: StateFlow<Boolean> = _saving
+
     fun save(category: CategoryRecord) {
-        viewModelScope.launch { repository.saveCategory(category) }
+        if (_saving.value) return
+        _saving.value = true
+        viewModelScope.launch {
+            try {
+                repository.saveCategory(category)
+            } finally {
+                _saving.value = false
+            }
+        }
     }
 
     fun delete(id: Long, onDone: () -> Unit) {
+        if (_saving.value) return
+        _saving.value = true
         viewModelScope.launch {
-            repository.deleteCategory(id)
-            onDone()
+            try {
+                repository.deleteCategory(id)
+                onDone()
+            } finally {
+                _saving.value = false
+            }
         }
     }
 }
@@ -109,7 +132,10 @@ fun CategoriesScreen(onBack: () -> Unit) {
         if (state.categories.isEmpty()) {
             EmptyState(text = "No categories yet", modifier = Modifier.padding(padding))
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            LazyColumn(
+                Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(bottom = 88.dp),
+            ) {
                 item { SectionHeader("Expense") }
                 items(expense, key = { it.id }) { category ->
                     CategoryItem(category) {
@@ -167,6 +193,7 @@ private fun CategoryEditor(
     var color by remember { mutableStateOf(existing?.colorArgb ?: CategoryPalette.first()) }
     var archived by remember { mutableStateOf(existing?.archived ?: false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    val saving by vm.saving.collectAsStateWithLifecycle()
 
     val nameOk = name.isNotBlank()
 
@@ -174,7 +201,10 @@ private fun CategoryEditor(
         onDismissRequest = onClose,
         title = { Text(if (existing == null) "New category" else "Edit category") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -206,7 +236,7 @@ private fun CategoryEditor(
                         Text("Archived")
                         Switch(checked = archived, onCheckedChange = { archived = it })
                     }
-                    TextButton(onClick = { confirmDelete = true }) {
+                    TextButton(onClick = { confirmDelete = true }, enabled = !saving) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -214,7 +244,7 @@ private fun CategoryEditor(
         },
         confirmButton = {
             TextButton(
-                enabled = nameOk,
+                enabled = nameOk && !saving,
                 onClick = {
                     vm.save(
                         CategoryRecord(
@@ -241,7 +271,7 @@ private fun CategoryEditor(
             confirmLabel = "Delete",
             onConfirm = {
                 confirmDelete = false
-                vm.delete(existing.id, onClose)
+                if (!saving) vm.delete(existing.id, onClose)
             },
             onDismiss = { confirmDelete = false },
         )

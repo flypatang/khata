@@ -22,7 +22,11 @@ import java.io.ByteArrayOutputStream
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
-data class BackupReport(val ok: Boolean, val message: String)
+/**
+ * [retriable] is true only when a destination failed while talking to it (a transport or provider
+ * error). Configuration problems (no passphrase, no destination, a refused WebDAV address) are not.
+ */
+data class BackupReport(val ok: Boolean, val message: String, val retriable: Boolean = false)
 
 class BackupManager(
     context: Context,
@@ -57,7 +61,10 @@ class BackupManager(
                     WebDavTarget(client, settings.webDavUrl, settings.webDavUser, password, settings.allowInsecureLan),
                     null,
                 )
-            } catch (e: BackupTargetException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A bad address must not stop the other destinations.
                 Destination("WebDAV", null, e.message ?: "The WebDAV address is not allowed")
             }
         }
@@ -109,11 +116,13 @@ class BackupManager(
         val parts = mutableListOf<String>()
         var anySucceeded = false
         var allSucceeded = true
+        var anyTransportFailure = false
         val chars = passphrase.toCharArray()
         try {
             for (d in destinations) {
                 val target = d.target
                 if (target == null) {
+                    // Configuration failure: retrying the same settings cannot help.
                     parts += "${d.label}: failed — ${d.error}"
                     allSucceeded = false
                     continue
@@ -127,13 +136,14 @@ class BackupManager(
                 } catch (e: Exception) {
                     parts += "${d.label}: failed — ${reasonFor(e)}"
                     allSucceeded = false
+                    anyTransportFailure = true
                 }
             }
         } finally {
             chars.fill('\u0000')
         }
 
-        val report = BackupReport(allSucceeded, parts.joinToString(" · "))
+        val report = BackupReport(allSucceeded, parts.joinToString(" · "), retriable = anyTransportFailure)
         recordResult(report, now = if (anySucceeded) now else null)
         return report
     }
@@ -190,8 +200,9 @@ class BackupManager(
                 val n = input.read(buffer)
                 if (n < 0) break
                 total += n
-                if (total > MAX_FILE_BYTES) {
-                    throw BackupFormatException("The chosen file is larger than 256 MiB")
+                // Stop as soon as the cap is passed, before more of the file is buffered.
+                if (total > BackupCodec.MAX_BACKUP_BYTES) {
+                    throw BackupFormatException("The file is too large to be a Khata backup")
                 }
                 out.write(buffer, 0, n)
             }
@@ -200,7 +211,6 @@ class BackupManager(
     }
 
     private companion object {
-        const val MAX_FILE_BYTES = 256L * 1024 * 1024
         const val BUFFER_BYTES = 64 * 1024
     }
 }

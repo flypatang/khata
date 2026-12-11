@@ -13,7 +13,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val report = container.backupManager.backupNow()
         return when {
             report.ok -> Result.success()
-            runAttemptCount < MAX_ATTEMPTS -> Result.retry()
+            report.retriable && runAttemptCount < MAX_ATTEMPTS -> Result.retry()
             else -> Result.failure()
         }
     }

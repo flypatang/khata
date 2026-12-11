@@ -287,7 +287,10 @@ private fun FolderSection(vm: BackupViewModel, settings: Settings) {
                 false
             }
             if (kept) {
+                val previous = settings.folderUri
                 vm.setFolderUri(context, uri.toString())
+                // Give back the permission for the folder that is no longer used.
+                if (previous.isNotEmpty() && previous != uri.toString()) releaseTreeUri(context, previous)
             } else {
                 vm.showStatus("Could not keep access to that folder. Try another one.")
             }
@@ -387,7 +390,7 @@ private fun WebDavSection(vm: BackupViewModel, settings: Settings, state: Backup
         OutlinedButton(
             onClick = { vm.testWebDav(context, url, user, insecure, newPassword) },
             enabled = !state.testing,
-        ) { Text("Test connection") }
+        ) { Text("Save and test") }
         if (state.testing) {
             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
         }
@@ -406,18 +409,19 @@ private fun ActionsSection(vm: BackupViewModel, settings: Settings, state: Backu
             "Last backup: ${formatBackupTime(settings.lastBackupAt)}",
             style = MaterialTheme.typography.bodyMedium,
         )
-        if (settings.lastBackupMessage.isNotBlank()) {
-            Text(
-                settings.lastBackupMessage,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (settings.lastBackupOk) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.error
-                },
-            )
-        }
-    } else {
+    }
+    // Shown even before any copy was saved, so a first background failure is visible.
+    if (settings.lastBackupMessage.isNotBlank()) {
+        Text(
+            settings.lastBackupMessage,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (settings.lastBackupOk) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.error
+            },
+        )
+    } else if (settings.lastBackupAt == 0L) {
         Text("No backup yet.", style = MaterialTheme.typography.bodyMedium)
     }
 }
@@ -521,13 +525,19 @@ private fun RestoreDialogs(
             dismissButton = { TextButton(onClick = vm::cancelRestore) { Text("Cancel") } },
         )
 
-        RestoreStep.Confirm -> ConfirmDialog(
-            title = "Replace all data?",
-            text = "Everything currently in Khata will be replaced by this backup.",
-            confirmLabel = "Restore",
-            onConfirm = { vm.confirmRestore(passphrase.toCharArray()) },
-            onDismiss = vm::backToPassphrase,
-        )
+        RestoreStep.Confirm -> if (passphrase.isEmpty()) {
+            // The screen's copy of the passphrase is gone (for example after rotation): ask for it again
+            // rather than restoring with nothing. This also keeps the confirm action unreachable when empty.
+            LaunchedEffect(Unit) { vm.backToPassphrase() }
+        } else {
+            ConfirmDialog(
+                title = "Replace all data?",
+                text = "Everything currently in Khata will be replaced by this backup.",
+                confirmLabel = "Restore",
+                onConfirm = { vm.confirmRestore(passphrase.toCharArray()) },
+                onDismiss = vm::backToPassphrase,
+            )
+        }
 
         RestoreStep.Working -> AlertDialog(
             onDismissRequest = {},

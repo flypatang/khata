@@ -96,9 +96,21 @@ class Repository(private val db: KhataDatabase) {
      * a rule saved on the 31st keeps returning to the 31st (see Recurrence.due).
      */
     suspend fun saveRecurring(r: RecurringRecord): Long {
-        val n = r.normalised().copy(anchorDayOfMonth = LocalDate.ofEpochDay(r.nextDateEpochDay).dayOfMonth)
+        val base = r.normalised()
         return db.withTransaction {
             val dao = db.recurringDao()
+            // Keep the stored anchor when the next date is unchanged (e.g. only the note was edited
+            // on a rule whose date was clamped: anchor 31, next date 28 Feb). Otherwise derive it.
+            val existing = if (base.id != 0L) dao.get(base.id) else null
+            val anchor = if (existing != null &&
+                existing.nextDateEpochDay == base.nextDateEpochDay &&
+                existing.anchorDayOfMonth in 1..31
+            ) {
+                existing.anchorDayOfMonth
+            } else {
+                LocalDate.ofEpochDay(base.nextDateEpochDay).dayOfMonth
+            }
+            val n = base.copy(anchorDayOfMonth = anchor)
             val entity = n.toEntity()
             if (n.id == 0L) {
                 dao.insert(entity)
@@ -248,7 +260,7 @@ class Repository(private val db: KhataDatabase) {
      * Appends rows, creating accounts and categories that do not exist by (case-insensitive) name.
      * Accounts created here are BANK; categories take the kind of the transaction. A blank
      * category becomes null. Rows with a blank account name, or a TRANSFER with a blank
-     * to_account, are skipped. Returns the number of rows inserted.
+     * to_account, or whose to_account is the same account as its account, are skipped. Returns the number of rows inserted.
      * @throws IllegalArgumentException when a row breaks the transaction invariants; the whole
      * import is rolled back.
      */
@@ -286,6 +298,10 @@ class Repository(private val db: KhataDatabase) {
         for (row in rows) {
             if (row.account.isBlank()) continue
             if (row.type == TxType.TRANSFER && row.toAccount.isBlank()) continue
+            // Names that resolve to the same account (e.g. differing only by case) make no transfer.
+            if (row.type == TxType.TRANSFER &&
+                row.account.trim().equals(row.toAccount.trim(), ignoreCase = true)
+            ) continue
             val accountId = accountId(row.account)
             val toAccountId = if (row.type == TxType.TRANSFER) accountId(row.toAccount) else null
             val categoryKind = when (row.type) {

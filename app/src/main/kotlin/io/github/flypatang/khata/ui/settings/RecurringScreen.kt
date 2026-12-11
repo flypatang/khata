@@ -5,6 +5,7 @@ package io.github.flypatang.khata.ui.settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -62,6 +63,7 @@ import io.github.flypatang.khata.ui.components.SubScreen
 import io.github.flypatang.khata.ui.formatDate
 import io.github.flypatang.khata.ui.formatMoney
 import io.github.flypatang.khata.ui.khataViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -87,8 +89,15 @@ class RecurringViewModel(
             RecurringUiState(rules, accounts, categories, settings)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RecurringUiState())
 
+    private val _saving = MutableStateFlow(false)
+
+    /** True while a save or delete is running; further calls are ignored. */
+    val saving: StateFlow<Boolean> = _saving
+
     /** [onResult] gets null on success, otherwise the message to show in the form. */
     fun save(rule: RecurringRecord, onResult: (String?) -> Unit) {
+        if (_saving.value) return
+        _saving.value = true
         viewModelScope.launch {
             try {
                 repository.saveRecurring(rule)
@@ -96,14 +105,22 @@ class RecurringViewModel(
                 onResult(null)
             } catch (e: IllegalArgumentException) {
                 onResult(e.message ?: "Check the form and try again.")
+            } finally {
+                _saving.value = false
             }
         }
     }
 
     fun delete(id: Long, onDone: () -> Unit) {
+        if (_saving.value) return
+        _saving.value = true
         viewModelScope.launch {
-            repository.deleteRecurring(id)
-            onDone()
+            try {
+                repository.deleteRecurring(id)
+                onDone()
+            } finally {
+                _saving.value = false
+            }
         }
     }
 }
@@ -136,7 +153,10 @@ fun RecurringScreen(onBack: () -> Unit) {
         if (state.rules.isEmpty()) {
             EmptyState(text = "No recurring transactions yet", modifier = Modifier.padding(padding))
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            LazyColumn(
+                Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(bottom = 88.dp),
+            ) {
                 items(state.rules, key = { it.id }) { rule ->
                     RuleItem(rule, state) {
                         editing = rule
@@ -214,6 +234,7 @@ private fun RecurringEditor(
     var endDate by remember { mutableStateOf(existing?.endDateEpochDay ?: nextDate) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    val saving by vm.saving.collectAsStateWithLifecycle()
 
     val amountMinor = MoneyFormat.parseMinor(amount, fractionDigits)
     val intervalValue = interval.toIntOrNull()?.takeIf { it in 1..365 }
@@ -353,13 +374,14 @@ private fun RecurringEditor(
 
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 if (existing != null) {
-                    TextButton(onClick = { confirmDelete = true }) {
+                    TextButton(onClick = { confirmDelete = true }, enabled = !saving) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)
                     }
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = onClose) { Text("Cancel") }
                 TextButton(
+                    enabled = !saving,
                     onClick = {
                         val accountKey = accountId
                         val amountValue = amountMinor
@@ -410,7 +432,7 @@ private fun RecurringEditor(
             confirmLabel = "Delete",
             onConfirm = {
                 confirmDelete = false
-                vm.delete(existing.id, onClose)
+                if (!vm.saving.value) vm.delete(existing.id, onClose)
             },
             onDismiss = { confirmDelete = false },
         )

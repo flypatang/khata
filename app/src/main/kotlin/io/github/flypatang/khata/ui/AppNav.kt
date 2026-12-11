@@ -1,6 +1,10 @@
 package io.github.flypatang.khata.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Home
@@ -17,6 +21,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.Lifecycle
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavController
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -60,6 +67,9 @@ fun AppNav() {
     val onTopLevel = TOP_LEVEL.any { it.route == currentRoute }
 
     Scaffold(
+        // Insets are handled per screen: top-level screens pad the status bar themselves, the
+        // NavigationBar pads the bottom, and SubScreen's own Scaffold pads its top bar.
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (onTopLevel) {
                 NavigationBar {
@@ -82,17 +92,21 @@ fun AppNav() {
             startDestination = HOME,
             modifier = Modifier.padding(inner),
         ) {
-            composable(HOME) {
-                HomeScreen(
-                    onAddTransaction = { navController.navigate("tx/0") },
-                    onOpenTransaction = { navController.navigate("tx/$it") },
-                )
+            composable(HOME) { entry ->
+                TopLevelContent {
+                    HomeScreen(
+                        onAddTransaction = { navController.navigateOnce(entry, "tx/0") },
+                        onOpenTransaction = { navController.navigateOnce(entry, "tx/$it") },
+                    )
+                }
             }
-            composable(TRANSACTIONS) {
-                TransactionsScreen(
-                    onAddTransaction = { navController.navigate("tx/0") },
-                    onOpenTransaction = { navController.navigate("tx/$it") },
-                )
+            composable(TRANSACTIONS) { entry ->
+                TopLevelContent {
+                    TransactionsScreen(
+                        onAddTransaction = { navController.navigateOnce(entry, "tx/0") },
+                        onOpenTransaction = { navController.navigateOnce(entry, "tx/$it") },
+                    )
+                }
             }
             composable(
                 route = "tx/{id}",
@@ -100,28 +114,50 @@ fun AppNav() {
             ) { entry ->
                 TransactionEditorScreen(
                     transactionId = entry.arguments?.getLong("id") ?: 0L,
-                    onDone = { navController.popBackStack() },
+                    onDone = { navController.popOnce(entry) },
                 )
             }
-            composable(BUDGETS) { BudgetsScreen() }
-            composable(REPORTS) { ReportsScreen() }
-            composable(SETTINGS) {
-                SettingsScreen(onOpen = { navController.navigate(it) })
+            composable(BUDGETS) {
+                TopLevelContent { BudgetsScreen() }
             }
-            composable("settings/accounts") {
-                AccountsScreen(onBack = { navController.popBackStack() })
+            composable(REPORTS) {
+                TopLevelContent { ReportsScreen() }
             }
-            composable("settings/categories") {
-                CategoriesScreen(onBack = { navController.popBackStack() })
+            composable(SETTINGS) { entry ->
+                TopLevelContent {
+                    SettingsScreen(onOpen = { navController.navigateOnce(entry, it) })
+                }
             }
-            composable("settings/recurring") {
-                RecurringScreen(onBack = { navController.popBackStack() })
+            composable("settings/accounts") { entry ->
+                AccountsScreen(onBack = { navController.popOnce(entry) })
             }
-            composable("settings/backup") {
-                BackupScreen(onBack = { navController.popBackStack() })
+            composable("settings/categories") { entry ->
+                CategoriesScreen(onBack = { navController.popOnce(entry) })
+            }
+            composable("settings/recurring") { entry ->
+                RecurringScreen(onBack = { navController.popOnce(entry) })
+            }
+            composable("settings/backup") { entry ->
+                BackupScreen(onBack = { navController.popOnce(entry) })
             }
         }
     }
+}
+
+/** Gives a top-level screen the status-bar gap it would otherwise get from a top bar. */
+@Composable
+private fun TopLevelContent(content: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize().statusBarsPadding()) { content() }
+}
+
+/** Pops the screen owning [entry], ignoring the call unless that screen is resumed (double-tap guard). */
+private fun NavController.popOnce(entry: NavBackStackEntry) {
+    if (entry.lifecycle.currentState == Lifecycle.State.RESUMED) popBackStack()
+}
+
+/** Navigates from the screen owning [from], ignoring the call unless that screen is resumed (double-tap guard). */
+private fun NavController.navigateOnce(from: NavBackStackEntry, route: String) {
+    if (from.lifecycle.currentState == Lifecycle.State.RESUMED) navigate(route)
 }
 
 private fun NavHostController.navigateTopLevel(route: String) {

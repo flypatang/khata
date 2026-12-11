@@ -18,4 +18,11 @@ class AppContainer(context: Context) {
     val backupManager: BackupManager by lazy {
         BackupManager(appContext, repository, settingsStore, secretStore)
     }
+
+    /**
+     * App lock state, owned here so it survives activity recreation (rotation) and dies with the
+     * process. Times come from SystemClock.elapsedRealtime(). 0 means "never" / "not set".
+     */
+    @Volatile var lastUnlockedAtMillis: Long = 0L
+    @Volatile var backgroundedAtMillis: Long = 0L
 }

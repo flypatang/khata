@@ -5,12 +5,15 @@ package io.github.flypatang.khata.ui.settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
@@ -49,6 +52,7 @@ import io.github.flypatang.khata.ui.components.EmptyState
 import io.github.flypatang.khata.ui.components.SubScreen
 import io.github.flypatang.khata.ui.formatMoney
 import io.github.flypatang.khata.ui.khataViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -76,13 +80,34 @@ class AccountsViewModel(
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AccountsUiState())
 
+    private val _saving = MutableStateFlow(false)
+
+    /** True while a save or delete is running; further calls are ignored. */
+    val saving: StateFlow<Boolean> = _saving
+
     fun save(account: AccountRecord) {
-        viewModelScope.launch { repository.saveAccount(account) }
+        if (_saving.value) return
+        _saving.value = true
+        viewModelScope.launch {
+            try {
+                repository.saveAccount(account)
+            } finally {
+                _saving.value = false
+            }
+        }
     }
 
     /** [onResult] gets false when the account still has transactions or recurring rules. */
     fun delete(id: Long, onResult: (Boolean) -> Unit) {
-        viewModelScope.launch { onResult(repository.deleteAccount(id)) }
+        if (_saving.value) return
+        _saving.value = true
+        viewModelScope.launch {
+            try {
+                onResult(repository.deleteAccount(id))
+            } finally {
+                _saving.value = false
+            }
+        }
     }
 }
 
@@ -105,7 +130,10 @@ fun AccountsScreen(onBack: () -> Unit) {
         if (state.rows.isEmpty()) {
             EmptyState(text = "No accounts yet", modifier = Modifier.padding(padding))
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            LazyColumn(
+                Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(bottom = 88.dp),
+            ) {
                 items(state.rows, key = { it.account.id }) { row ->
                     ListItem(
                         headlineContent = { Text(row.account.name) },
@@ -154,6 +182,7 @@ private fun AccountEditor(
     var archived by remember { mutableStateOf(existing?.archived ?: false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var deleteError by remember { mutableStateOf<String?>(null) }
+    val saving by vm.saving.collectAsStateWithLifecycle()
 
     val nameOk = name.isNotBlank()
     val openingMinor = MoneyFormat.parseMinor(opening, fractionDigits)
@@ -162,7 +191,10 @@ private fun AccountEditor(
         onDismissRequest = onClose,
         title = { Text(if (existing == null) "New account" else "Edit account") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -185,6 +217,12 @@ private fun AccountEditor(
                     label = "Opening balance",
                     isError = openingMinor == null,
                     modifier = Modifier.fillMaxWidth(),
+                    allowNegative = true,
+                )
+                Text(
+                    "Use a minus sign for money you owe",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (existing != null) {
                     Row(
@@ -195,7 +233,7 @@ private fun AccountEditor(
                         Text("Archived")
                         Switch(checked = archived, onCheckedChange = { archived = it })
                     }
-                    TextButton(onClick = { confirmDelete = true }) {
+                    TextButton(onClick = { confirmDelete = true }, enabled = !saving) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -204,7 +242,7 @@ private fun AccountEditor(
         },
         confirmButton = {
             TextButton(
-                enabled = nameOk && openingMinor != null,
+                enabled = nameOk && openingMinor != null && !saving,
                 onClick = {
                     openingMinor?.let { amount ->
                         vm.save(
@@ -234,7 +272,7 @@ private fun AccountEditor(
             confirmLabel = "Delete",
             onConfirm = {
                 confirmDelete = false
-                vm.delete(existing.id) { deleted ->
+                if (!saving) vm.delete(existing.id) { deleted ->
                     if (deleted) {
                         onClose()
                     } else {

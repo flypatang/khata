@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
@@ -195,7 +197,7 @@ private fun BudgetEditDialog(
         onDismissRequest = onDismiss,
         title = { Text("Budget for ${row.category.name}") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 AmountField(
                     value = text,
                     onValueChange = {
@@ -212,6 +214,11 @@ private fun BudgetEditDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+                if (row.budget != null) {
+                    TextButton(onClick = onRemove, modifier = Modifier.fillMaxWidth()) {
+                        Text("Remove budget")
+                    }
+                }
             }
         },
         confirmButton = {
@@ -227,12 +234,7 @@ private fun BudgetEditDialog(
             }
         },
         dismissButton = {
-            Row {
-                if (row.budget != null) {
-                    TextButton(onClick = onRemove) { Text("Remove budget") }
-                }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }

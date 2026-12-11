@@ -69,6 +69,15 @@ internal fun restoreErrorMessage(e: Throwable): String = when (e) {
     else -> "Restore failed."
 }
 
+/** Scheme, host and port of [url]. A WebDAV password may only be sent to the server it was saved for. */
+internal fun webDavOrigin(url: String): String {
+    val uri = Uri.parse(url)
+    return "${uri.scheme.orEmpty().lowercase()}://${uri.host.orEmpty().lowercase()}:${uri.port}"
+}
+
+/** What saving the WebDAV fields did. */
+private enum class WebDavSave { Refused, Saved, NeedsPassword }
+
 class BackupViewModel(private val container: AppContainer) : ViewModel() {
 
     val settings: StateFlow<Settings> = container.settingsStore.settings
@@ -78,18 +87,27 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
     val state: StateFlow<BackupUiState> = _state
 
     init {
-        viewModelScope.launch {
-            val (hasPassphrase, hasWebDavPassword) = withContext(Dispatchers.IO) {
-                (container.secretStore.get(SecretStore.BACKUP_PASSPHRASE) != null) to
-                    (container.secretStore.get(SecretStore.WEBDAV_PASSWORD) != null)
-            }
-            _state.update { it.copy(hasPassphrase = hasPassphrase, hasWebDavPassword = hasWebDavPassword) }
+        viewModelScope.launch { refreshSecretFlags() }
+    }
+
+    /**
+     * Re-reads both secret flags from the store. A Keystore reset can wipe the other secret too,
+     * so every secret write is followed by this.
+     */
+    private suspend fun refreshSecretFlags() {
+        val (hasPassphrase, hasWebDavPassword) = withContext(Dispatchers.IO) {
+            (container.secretStore.get(SecretStore.BACKUP_PASSPHRASE) != null) to
+                (container.secretStore.get(SecretStore.WEBDAV_PASSWORD) != null)
         }
+        _state.update { it.copy(hasPassphrase = hasPassphrase, hasWebDavPassword = hasWebDavPassword) }
     }
 
     fun showStatus(message: String) = setStatus(message)
 
     private fun setStatus(message: String?) = _state.update { it.copy(status = message) }
+
+    /** Each new user action clears the previous message so a stale one does not linger. */
+    private fun startAction() = setStatus(null)
 
     private fun updateRestore(transform: (RestoreFlow) -> RestoreFlow) =
         _state.update { s -> s.copy(restore = s.restore?.let(transform)) }
@@ -135,14 +153,19 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
 
     // ---- Passphrase -------------------------------------------------------------------------
 
-    fun savePassphrase(value: String) = launchSafely {
-        withContext(Dispatchers.IO) { container.secretStore.put(SecretStore.BACKUP_PASSPHRASE, value) }
-        _state.update { it.copy(hasPassphrase = true, status = "Passphrase saved.") }
+    fun savePassphrase(value: String) {
+        startAction()
+        launchSafely {
+            withContext(Dispatchers.IO) { container.secretStore.put(SecretStore.BACKUP_PASSPHRASE, value) }
+            refreshSecretFlags()
+            setStatus("Passphrase saved.")
+        }
     }
 
     // ---- Schedule ---------------------------------------------------------------------------
 
     fun setBackupEnabled(context: Context, enabled: Boolean) {
+        startAction()
         if (enabled) {
             backupBlockReason(_state.value.hasPassphrase, settings.value)?.let {
                 setStatus(it)
@@ -152,18 +175,21 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         launchSafely { updateSettings(context) { it.copy(backupEnabled = enabled) } }
     }
 
-    fun setInterval(context: Context, hours: Int) = launchSafely {
-        updateSettings(context) { it.copy(backupIntervalHours = hours) }
+    fun setInterval(context: Context, hours: Int) {
+        startAction()
+        launchSafely { updateSettings(context) { it.copy(backupIntervalHours = hours) } }
     }
 
-    fun setKeep(keep: Int) = launchSafely {
-        updateSettings(null) { it.copy(backupKeep = keep.coerceIn(1, 60)) }
+    fun setKeep(keep: Int) {
+        startAction()
+        launchSafely { updateSettings(null) { it.copy(backupKeep = keep.coerceIn(1, 60)) } }
     }
 
     // ---- Folder destination -----------------------------------------------------------------
 
     /** Called after the persistable permission for [uri] has been taken (or released for ""). */
     fun setFolderUri(context: Context, uri: String) {
+        startAction()
         val wasOn = settings.value.backupEnabled
         launchSafely {
             val now = updateSettings(context) { it.copy(folderUri = uri).withDestinationGuard() }
@@ -181,6 +207,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         allowInsecureLan: Boolean,
         newPassword: String?,
     ) {
+        startAction()
         launchSafely(onError = ::webDavError) {
             saveWebDavSettings(context, url, user, allowInsecureLan, newPassword)
         }
@@ -194,6 +221,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         allowInsecureLan: Boolean,
         newPassword: String?,
     ) {
+        startAction()
         if (url.isBlank()) {
             _state.update { it.copy(webDavMessage = "Enter a WebDAV address first.") }
             return
@@ -202,11 +230,13 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         launchSafely(onError = { e ->
             _state.update { it.copy(testing = false, webDavMessage = e.message ?: "Connection failed.") }
         }) {
-            if (saveWebDavSettings(context, url, user, allowInsecureLan, newPassword)) {
-                val message = withContext(Dispatchers.IO) { checkWebDav() }
-                _state.update { it.copy(testing = false, webDavMessage = message) }
-            } else {
-                _state.update { it.copy(testing = false) }
+            when (saveWebDavSettings(context, url, user, allowInsecureLan, newPassword)) {
+                WebDavSave.Saved -> {
+                    val message = withContext(Dispatchers.IO) { checkWebDav() }
+                    _state.update { it.copy(testing = false, webDavMessage = message) }
+                }
+                // Nothing to check yet: the message set by the save says what is missing.
+                WebDavSave.Refused, WebDavSave.NeedsPassword -> _state.update { it.copy(testing = false) }
             }
         }
     }
@@ -215,24 +245,34 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         _state.update { it.copy(webDavMessage = e.message ?: "Could not save.") }
     }
 
-    /** Returns false (and sets the WebDAV message) when the URL is refused; nothing is stored then. */
+    /**
+     * Stores the WebDAV fields. Refused when the URL fails the policy (nothing is stored then).
+     * When the server changes and no new password is typed, the stored password is removed, so the
+     * old password is never sent to the new server.
+     */
     private suspend fun saveWebDavSettings(
         context: Context,
         url: String,
         user: String,
         allowInsecureLan: Boolean,
         newPassword: String?,
-    ): Boolean {
+    ): WebDavSave {
         val trimmed = url.trim()
         val problem = if (trimmed.isEmpty()) null else WebDavUrlPolicy.validate(trimmed, allowInsecureLan)
         if (problem != null) {
             _state.update { it.copy(webDavMessage = problem) }
-            return false
+            return WebDavSave.Refused
         }
-        if (newPassword != null) {
+        val serverChanged = trimmed.isNotEmpty() && webDavOrigin(trimmed) != webDavOrigin(settings.value.webDavUrl)
+        val needsPassword = serverChanged && newPassword.isNullOrEmpty()
+        if (newPassword != null || needsPassword) {
             withContext(Dispatchers.IO) {
-                container.secretStore.put(SecretStore.WEBDAV_PASSWORD, newPassword.ifEmpty { null })
+                container.secretStore.put(
+                    SecretStore.WEBDAV_PASSWORD,
+                    if (needsPassword) null else newPassword?.ifEmpty { null },
+                )
             }
+            refreshSecretFlags()
         }
         val wasOn = settings.value.backupEnabled
         val now = updateSettings(context) {
@@ -245,12 +285,11 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         noteIfTurnedOff(wasOn, now)
         _state.update { s ->
             s.copy(
-                hasWebDavPassword = newPassword?.isNotEmpty() ?: s.hasWebDavPassword,
-                webDavMessage = "Saved.",
+                webDavMessage = if (needsPassword) "Enter the password for the new server." else "Saved.",
                 webDavSaves = s.webDavSaves + 1,
             )
         }
-        return true
+        return if (needsPassword) WebDavSave.NeedsPassword else WebDavSave.Saved
     }
 
     /** Runs on Dispatchers.IO. Returns the message to show. */
@@ -272,6 +311,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
 
     fun backupNow() {
         if (_state.value.busy) return
+        startAction()
         if (!_state.value.hasPassphrase) {
             setStatus("Set a passphrase before backing up.")
             return
@@ -288,6 +328,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
     // ---- Restore ----------------------------------------------------------------------------
 
     fun beginRestoreFromDestination() {
+        startAction()
         launchSafely(onError = { e -> setStatus(e.message ?: "Could not read the destinations.") }) {
             val targets = withContext(Dispatchers.IO) { container.backupManager.targets() }
             when {
@@ -301,8 +342,10 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun chooseTarget(target: Pair<String, BackupTarget>) =
+    fun chooseTarget(target: Pair<String, BackupTarget>) {
+        startAction()
         chooseTarget(target, _state.value.restore?.targets.orEmpty())
+    }
 
     private fun chooseTarget(target: Pair<String, BackupTarget>, targets: List<Pair<String, BackupTarget>>) {
         _state.update {
@@ -327,6 +370,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
         updateRestore { it.copy(step = RestoreStep.Passphrase, selectedName = name, error = null) }
 
     fun beginRestoreFromFile(uri: Uri) {
+        startAction()
         _state.update { it.copy(restore = RestoreFlow(step = RestoreStep.Passphrase, fileUri = uri)) }
     }
 
@@ -341,6 +385,7 @@ class BackupViewModel(private val container: AppContainer) : ViewModel() {
      * On failure the flow goes back to the passphrase step with the message.
      */
     fun confirmRestore(passphrase: CharArray) {
+        startAction()
         val flow = _state.value.restore
         if (flow == null || (flow.chosen == null && flow.fileUri == null)) {
             passphrase.fill(' ')
