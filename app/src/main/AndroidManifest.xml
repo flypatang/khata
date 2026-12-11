@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Used only to reach the WebDAV server the user configures for backups. Nothing else. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+      allowBackup=false and the extraction rules keep the database out of Google's cloud backup
+      and device-to-device transfer: backups go only where the user sends them, encrypted.
+      Cleartext HTTP is allowed by the platform but refused by WebDavUrlPolicy unless the user
+      opts in for a server on their own LAN (backups are encrypted before they leave the app).
+    -->
+    <application
+        android:name=".KhataApp"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Khata"
+        android:usesCleartextTraffic="true">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
