@@ -383,3 +383,66 @@ screenshots or the recent-apps thumbnail.
 - `khata_pc_server.py`: a WebDAV-subset server for one folder (PROPFIND, MKCOL, PUT, GET,
   DELETE, MOVE) with HTTP Basic auth, for a PC on the home network. Standard library only.
 - `khata_decrypt.py`: turns a `.khata` file into JSON on the PC. Needs the `cryptography` package.
+
+## UI contracts
+
+These are the seams between separately written parts of the app. Signatures are exact.
+
+```kotlin
+// AppContainer.kt
+class AppContainer(context: Context) {
+    val database: KhataDatabase; val repository: Repository; val settingsStore: SettingsStore
+    val secretStore: SecretStore; val backupManager: BackupManager
+}
+// KhataApp.kt
+class KhataApp : Application() {
+    val container: AppContainer   // by lazy
+    // onCreate: on an application CoroutineScope(SupervisorJob() + Dispatchers.IO):
+    //   repository.seedIfEmpty(); repository.materialiseRecurring(today); BackupScheduler.apply(this, settings.first())
+}
+
+// ui/Common.kt
+@Composable fun rememberContainer(): AppContainer
+/** viewModel() with a factory that hands the AppContainer to [create]. */
+@Composable inline fun <reified VM : ViewModel> khataViewModel(crossinline create: (AppContainer) -> VM): VM
+/** "₹1,234.50", "-₹20.00". */
+fun formatMoney(minor: Long, settings: Settings): String
+fun formatDate(epochDay: Long): String          // "11 Dec 2026"
+
+// ui/theme/Theme.kt
+@Composable fun KhataTheme(content: @Composable () -> Unit)
+val IncomeColor: Color   // readable green in both themes
+val ExpenseColor: Color  // readable red in both themes
+
+// ui/components/Components.kt
+@Composable fun MonthSwitcher(month: YearMonth, onChange: (YearMonth) -> Unit, modifier: Modifier = Modifier)
+@Composable fun AmountField(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier, isError: Boolean = false)
+@Composable fun <T> DropdownField(label: String, options: List<T>, selected: T?, optionLabel: (T) -> String, onSelected: (T) -> Unit, modifier: Modifier = Modifier)
+@Composable fun DateField(label: String, epochDay: Long, onChange: (Long) -> Unit, modifier: Modifier = Modifier)
+@Composable fun ConfirmDialog(title: String, text: String, confirmLabel: String, onConfirm: () -> Unit, onDismiss: () -> Unit)
+@Composable fun SectionHeader(text: String, modifier: Modifier = Modifier)
+@Composable fun EmptyState(text: String, modifier: Modifier = Modifier)
+/** A Scaffold with a top bar holding [title] and a back arrow, for the screens below Settings. */
+@Composable fun SubScreen(title: String, onBack: () -> Unit, floatingActionButton: @Composable () -> Unit = {}, content: @Composable (PaddingValues) -> Unit)
+
+// Screens. The five bottom-bar screens are drawn inside AppNav's Scaffold and must NOT add their
+// own Scaffold or top bar; they take a Modifier-free signature and fill the space they are given.
+// ui/home/HomeScreen.kt
+@Composable fun HomeScreen(onAddTransaction: () -> Unit, onOpenTransaction: (Long) -> Unit)
+// ui/transactions/TransactionsScreen.kt, ui/transactions/TransactionEditorScreen.kt
+@Composable fun TransactionsScreen(onAddTransaction: () -> Unit, onOpenTransaction: (Long) -> Unit)
+@Composable fun TransactionEditorScreen(transactionId: Long, onDone: () -> Unit)   // uses SubScreen
+// ui/budgets/BudgetsScreen.kt
+@Composable fun BudgetsScreen()
+// ui/reports/ReportsScreen.kt
+@Composable fun ReportsScreen()
+// ui/settings/*.kt
+@Composable fun SettingsScreen(onOpen: (String) -> Unit)   // routes: "settings/accounts", "settings/categories", "settings/recurring", "settings/backup"
+@Composable fun AccountsScreen(onBack: () -> Unit)         // these three use SubScreen
+@Composable fun CategoriesScreen(onBack: () -> Unit)
+@Composable fun RecurringScreen(onBack: () -> Unit)
+// ui/backup/BackupScreen.kt
+@Composable fun BackupScreen(onBack: () -> Unit)           // uses SubScreen
+// ui/AppNav.kt
+@Composable fun AppNav()   // NavHost + bottom bar; routes "home", "transactions", "budgets", "reports", "settings", "tx/{id}", and the four settings routes
+```
