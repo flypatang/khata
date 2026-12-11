@@ -11,6 +11,7 @@ import io.github.flypatang.khata.core.model.RecurringRecord
 import io.github.flypatang.khata.core.model.Snapshot
 import io.github.flypatang.khata.core.model.TransactionRecord
 import io.github.flypatang.khata.core.model.TxType
+import io.github.flypatang.khata.core.money.MoneyFormat
 import io.github.flypatang.khata.core.recurring.Recurrence
 import io.github.flypatang.khata.data.db.AccountEntity
 import io.github.flypatang.khata.data.db.BudgetEntity
@@ -21,6 +22,7 @@ import io.github.flypatang.khata.data.db.toEntity
 import io.github.flypatang.khata.data.db.toRecord
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.time.LocalDate
 
 class Repository(private val db: KhataDatabase) {
 
@@ -89,9 +91,12 @@ class Repository(private val db: KhataDatabase) {
         }
     }
 
-    /** Same invariants as [saveTransaction]. */
+    /**
+     * Same invariants as [saveTransaction]. The chosen next date sets the day-of-month anchor, so
+     * a rule saved on the 31st keeps returning to the 31st (see Recurrence.due).
+     */
     suspend fun saveRecurring(r: RecurringRecord): Long {
-        val n = r.normalised()
+        val n = r.normalised().copy(anchorDayOfMonth = LocalDate.ofEpochDay(r.nextDateEpochDay).dayOfMonth)
         return db.withTransaction {
             val dao = db.recurringDao()
             val entity = n.toEntity()
@@ -194,7 +199,17 @@ class Repository(private val db: KhataDatabase) {
             if (result.finished) {
                 recurringDao.deleteById(rule.id)
             } else {
-                recurringDao.update(entity.copy(nextDateEpochDay = result.nextDateEpochDay))
+                // Write back directly, not through saveRecurring: the anchor must stay as it was.
+                // A rule with no anchor (0) gets the day of its current start date, so that it
+                // does not drift once the start date moves.
+                val anchor = if (entity.anchorDayOfMonth in 1..31) {
+                    entity.anchorDayOfMonth
+                } else {
+                    LocalDate.ofEpochDay(entity.nextDateEpochDay).dayOfMonth
+                }
+                recurringDao.update(
+                    entity.copy(nextDateEpochDay = result.nextDateEpochDay, anchorDayOfMonth = anchor),
+                )
             }
         }
         made
@@ -232,9 +247,10 @@ class Repository(private val db: KhataDatabase) {
     /**
      * Appends rows, creating accounts and categories that do not exist by (case-insensitive) name.
      * Accounts created here are BANK; categories take the kind of the transaction. A blank
-     * category becomes null. Returns rows added.
-     * @throws IllegalArgumentException when a row breaks the transaction invariants or a
-     * transfer has no destination account; the whole import is rolled back.
+     * category becomes null. Rows with a blank account name, or a TRANSFER with a blank
+     * to_account, are skipped. Returns the number of rows inserted.
+     * @throws IllegalArgumentException when a row breaks the transaction invariants; the whole
+     * import is rolled back.
      */
     suspend fun importCsv(rows: List<CsvTransaction>): Int = db.withTransaction {
         val now = System.currentTimeMillis()
@@ -266,7 +282,10 @@ class Repository(private val db: KhataDatabase) {
         }
 
         val txDao = db.transactionDao()
+        var inserted = 0
         for (row in rows) {
+            if (row.account.isBlank()) continue
+            if (row.type == TxType.TRANSFER && row.toAccount.isBlank()) continue
             val accountId = accountId(row.account)
             val toAccountId = if (row.type == TxType.TRANSFER) accountId(row.toAccount) else null
             val categoryKind = when (row.type) {
@@ -287,8 +306,9 @@ class Repository(private val db: KhataDatabase) {
                 note = row.note,
             ).normalised()
             txDao.insert(record.copy(createdAt = now, updatedAt = now).toEntity())
+            inserted++
         }
-        rows.size
+        inserted
     }
 
     private fun TransactionRecord.normalised(): TransactionRecord {
@@ -311,6 +331,7 @@ class Repository(private val db: KhataDatabase) {
 
     private fun requireValid(type: TxType, amountMinor: Long, accountId: Long, toAccountId: Long?) {
         require(amountMinor > 0) { "amountMinor must be positive" }
+        require(amountMinor <= MoneyFormat.MAX_AMOUNT_MINOR) { "Amount is too large" }
         if (type == TxType.TRANSFER) {
             require(toAccountId != null) { "A transfer needs a destination account" }
             require(toAccountId != accountId) { "A transfer needs two different accounts" }

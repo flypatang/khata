@@ -5,12 +5,19 @@ package io.github.flypatang.khata.core.money
  * No floating point is used anywhere.
  */
 object MoneyFormat {
+    /** The largest amount accepted from users or CSV files: 10^15 minor units (10^13 rupees at
+     *  two fraction digits). Far below Long.MAX_VALUE, so sums of a few amounts cannot overflow. */
+    const val MAX_AMOUNT_MINOR = 1_000_000_000_000_000L
+
     /** "1,234.50" -> 123450 for fractionDigits = 2. Accepts an optional leading '-' or '+',
-     *  ',' and ' ' as grouping separators, '.' as the decimal separator. Returns null for anything
-     *  else: empty text, letters, more fraction digits than allowed, or a value that overflows. */
+     *  ',' or ' ' as grouping separators, '.' as the decimal separator. Surrounding whitespace
+     *  (including U+00A0) is ignored. Grouping is strict: the first group has 1 to 3 digits, each
+     *  later group exactly 3, and only one kind of separator is used. Returns null for anything
+     *  else: empty text, letters, bad grouping ("1,5", "12,34", "1,,0"), more fraction digits than
+     *  allowed, or a value that overflows. */
     fun parseMinor(text: String, fractionDigits: Int = 2): Long? {
         require(fractionDigits >= 0) { "fractionDigits must not be negative" }
-        var body = text
+        var body = text.trim { it.isWhitespace() || it == ' ' }
         var negative = false
         if (body.startsWith('-')) {
             negative = true
@@ -19,24 +26,27 @@ object MoneyFormat {
             body = body.substring(1)
         }
 
-        val intDigits = StringBuilder()
-        val fracDigits = StringBuilder()
-        var seenPoint = false
-        for (c in body) {
-            when {
-                c in '0'..'9' -> if (seenPoint) fracDigits.append(c) else intDigits.append(c)
-                c == ',' || c == ' ' -> if (seenPoint) return null // grouping only before the point
-                c == '.' -> {
-                    if (seenPoint) return null
-                    seenPoint = true
-                }
-                else -> return null
-            }
-        }
-        if (intDigits.isEmpty() && fracDigits.isEmpty()) return null
-        if (fracDigits.length > fractionDigits) return null
+        val point = body.indexOf('.')
+        val intText = if (point < 0) body else body.substring(0, point)
+        val fracText = if (point < 0) "" else body.substring(point + 1)
+        if (!fracText.all { it in '0'..'9' }) return null // also rejects a second point
 
-        val digits = intDigits.toString() + fracDigits.toString().padEnd(fractionDigits, '0')
+        val intDigits: String = if (intText.contains(',') || intText.contains(' ')) {
+            if (intText.contains(',') && intText.contains(' ')) return null
+            val separator = if (intText.contains(',')) ',' else ' '
+            val groups = intText.split(separator)
+            if (groups.any { g -> g.isEmpty() || !g.all { it in '0'..'9' } }) return null
+            if (groups[0].length > 3) return null
+            if (groups.drop(1).any { it.length != 3 }) return null
+            groups.joinToString("")
+        } else {
+            if (!intText.all { it in '0'..'9' }) return null
+            intText
+        }
+        if (intDigits.isEmpty() && fracText.isEmpty()) return null
+        if (fracText.length > fractionDigits) return null
+
+        val digits = intDigits + fracText.padEnd(fractionDigits, '0')
         // toLongOrNull returns null on overflow; the negative form lets Long.MIN_VALUE parse.
         return if (negative) "-$digits".toLongOrNull() else digits.toLongOrNull()
     }

@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "b982c6178cff2cb57b9d56ffebb8de74",
+    "identityHash": "f15f76ac52c9d79c6c5cd9ef9799d252",
     "entities": [
       {
         "tableName": "accounts",
@@ -242,7 +242,7 @@
       },
       {
         "tableName": "recurring",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `type` TEXT NOT NULL, `amountMinor` INTEGER NOT NULL, `accountId` INTEGER NOT NULL, `toAccountId` INTEGER, `categoryId` INTEGER, `payee` TEXT NOT NULL, `note` TEXT NOT NULL, `frequency` TEXT NOT NULL, `interval` INTEGER NOT NULL, `nextDateEpochDay` INTEGER NOT NULL, `endDateEpochDay` INTEGER)",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `type` TEXT NOT NULL, `amountMinor` INTEGER NOT NULL, `accountId` INTEGER NOT NULL, `toAccountId` INTEGER, `categoryId` INTEGER, `payee` TEXT NOT NULL, `note` TEXT NOT NULL, `frequency` TEXT NOT NULL, `interval` INTEGER NOT NULL, `nextDateEpochDay` INTEGER NOT NULL, `endDateEpochDay` INTEGER, `anchorDayOfMonth` INTEGER NOT NULL)",
         "fields": [
           {
             "fieldPath": "id",
@@ -312,6 +312,12 @@
             "fieldPath": "endDateEpochDay",
             "columnName": "endDateEpochDay",
             "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "anchorDayOfMonth",
+            "columnName": "anchorDayOfMonth",
+            "affinity": "INTEGER",
+            "notNull": true
           }
         ],
         "primaryKey": {
@@ -324,7 +330,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b982c6178cff2cb57b9d56ffebb8de74')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f15f76ac52c9d79c6c5cd9ef9799d252')"
     ]
   }
 }

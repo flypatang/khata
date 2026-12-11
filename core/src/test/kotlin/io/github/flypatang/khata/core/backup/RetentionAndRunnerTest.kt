@@ -8,6 +8,8 @@ import java.time.Instant
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RetentionTest {
@@ -15,6 +17,7 @@ class RetentionTest {
     private val old2 = "khata-20261202-000000.khata"
     private val old3 = "khata-20261203-000000.khata"
     private val newest = "khata-20261204-000000.khata"
+    private val now = Instant.parse("2026-12-11T19:30:00Z").toEpochMilli()
 
     @Test
     fun keepsTheNewestAndSelectsTheRest() {
@@ -54,6 +57,44 @@ class RetentionTest {
     fun emptyListSelectsNothing() {
         assertEquals(emptyList(), Retention.selectForDeletion(emptyList(), 3))
     }
+
+    @Test
+    fun impossibleCalendarDatesAreNotBackupNames() {
+        assertFalse(BackupCodec.isBackupFileName("khata-99999999-999999.khata"))
+        assertFalse(BackupCodec.isBackupFileName("khata-20261301-000000.khata"))
+        assertFalse(BackupCodec.isBackupFileName("khata-20260230-000000.khata"))
+        assertFalse(BackupCodec.isBackupFileName("khata-20261201-240000.khata"))
+        assertNull(BackupCodec.timestampOf("khata-99999999-999999.khata"))
+        assertTrue(BackupCodec.isBackupFileName("khata-20261231-235959.khata"))
+    }
+
+    @Test
+    fun timestampOfIsUtcEpochMillis() {
+        assertEquals(now, BackupCodec.timestampOf("khata-20261211-193000.khata"))
+        assertNull(BackupCodec.timestampOf("notes.txt"))
+    }
+
+    @Test
+    fun farFutureBackupsNeitherDeletedNorCounted() {
+        val future = "khata-99991231-235959.khata"
+        // Without a clock the future name counts as the newest, which is the hazard the clock guards against.
+        assertEquals(
+            listOf(old1, old2).sorted(),
+            Retention.selectForDeletion(listOf(old1, old2, future), 1).sorted(),
+        )
+        // With the clock, the future file is ignored: it is not deleted and does not count towards keep.
+        val selected = Retention.selectForDeletion(listOf(old1, old2, old3, future), 2, now)
+        assertEquals(listOf(old1).sorted(), selected.sorted())
+        assertTrue(future !in selected)
+        assertEquals(emptyList(), Retention.selectForDeletion(listOf(future), 1, now))
+    }
+
+    @Test
+    fun backupWithinTwentyFourHoursOfTheClockStillCounts() {
+        val soon = "khata-20261212-183000.khata" // 23 h after now
+        val selected = Retention.selectForDeletion(listOf(old1, soon), 1, now)
+        assertEquals(listOf(old1), selected)
+    }
 }
 
 class BackupRunnerTest {
@@ -70,8 +111,12 @@ class BackupRunnerTest {
         val files: MutableMap<String, ByteArray> = mutableMapOf(),
         var dropUploads: Boolean = false,
         var failDeleteOf: Set<String> = emptySet(),
+        var reportSizes: Boolean = true,
+        var sizeLie: Long? = null,
     ) : BackupTarget {
         var prepared = 0
+        val deletions = mutableListOf<String>()
+
         override fun prepare() {
             prepared++
         }
@@ -87,7 +132,13 @@ class BackupRunnerTest {
 
         override fun delete(name: String) {
             if (name in failDeleteOf) throw BackupTargetException("refused to delete $name")
+            deletions += name
             files.remove(name)
+        }
+
+        override fun sizeOf(name: String): Long? {
+            if (!reportSizes) return null
+            return sizeLie ?: files[name]?.size?.toLong()
         }
     }
 
@@ -140,6 +191,33 @@ class BackupRunnerTest {
     }
 
     @Test
+    fun sizeMismatchFailsBeforeAnyDeletion() {
+        val old1 = "khata-20261201-000000.khata"
+        val old2 = "khata-20261202-000000.khata"
+        val target = FakeTarget(
+            files = mutableMapOf(old1 to ByteArray(1), old2 to ByteArray(1)),
+            sizeLie = 1L,
+        )
+        val e = assertFailsWith<BackupTargetException> {
+            BackupRunner.run(target, snapshot, passphrase, keep = 1, nowMillis = now,
+                iterations = BackupCrypto.MIN_ITERATIONS)
+        }
+        assertTrue(e.message!!.contains("wrong size"), e.message)
+        assertEquals(emptyList(), target.deletions)
+        assertTrue(old1 in target.files && old2 in target.files)
+    }
+
+    @Test
+    fun unknownSizeProceeds() {
+        val old1 = "khata-20261201-000000.khata"
+        val target = FakeTarget(files = mutableMapOf(old1 to ByteArray(1)), reportSizes = false)
+        val outcome = BackupRunner.run(target, snapshot, passphrase, keep = 1, nowMillis = now,
+            iterations = BackupCrypto.MIN_ITERATIONS)
+        assertEquals(listOf(old1), outcome.deleted)
+        assertEquals(setOf(newName), target.files.keys)
+    }
+
+    @Test
     fun newestUploadIsNeverDeletedEvenIfItSortsOldest() {
         // Clock skew: an existing backup has a later timestamp than the one just made.
         val future = "khata-20991231-235959.khata"
@@ -148,6 +226,17 @@ class BackupRunnerTest {
             iterations = BackupCrypto.MIN_ITERATIONS)
         assertTrue(newName in target.files)
         assertEquals(emptyList(), outcome.deleted)
+    }
+
+    @Test
+    fun farFutureFileDoesNotPushRealBackupsOut() {
+        val real = "khata-20261201-000000.khata"
+        val future = "khata-99991231-235959.khata"
+        val target = FakeTarget(files = mutableMapOf(real to ByteArray(1), future to ByteArray(1)))
+        val outcome = BackupRunner.run(target, snapshot, passphrase, keep = 2, nowMillis = now,
+            iterations = BackupCrypto.MIN_ITERATIONS)
+        assertEquals(emptyList(), outcome.deleted)
+        assertTrue(real in target.files && future in target.files && newName in target.files)
     }
 
     @Test

@@ -29,7 +29,7 @@ fun BudgetEntity.toRecord(): BudgetRecord = BudgetRecord(id, categoryId, amountM
 fun BudgetRecord.toEntity(): BudgetEntity = BudgetEntity(id, categoryId, amountMinor)
 
 fun RecurringEntity.toRecord(): RecurringRecord =
-    RecurringRecord(id, type, amountMinor, accountId, toAccountId, categoryId, payee, note, frequency, interval, nextDateEpochDay, endDateEpochDay)
+    RecurringRecord(id, type, amountMinor, accountId, toAccountId, categoryId, payee, note, frequency, interval, nextDateEpochDay, endDateEpochDay, anchorDayOfMonth)
 
 fun RecurringRecord.toEntity(): RecurringEntity =
-    RecurringEntity(id, type, amountMinor, accountId, toAccountId, categoryId, payee, note, frequency, interval, nextDateEpochDay, endDateEpochDay)
+    RecurringEntity(id, type, amountMinor, accountId, toAccountId, categoryId, payee, note, frequency, interval, nextDateEpochDay, endDateEpochDay, anchorDayOfMonth)

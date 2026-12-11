@@ -199,6 +199,72 @@ class ReportsTest {
         assertEquals(listOf(BudgetProgress(budgets[0], 500L), BudgetProgress(budgets[1], 0L)), progress)
     }
 
+    // ---- overflow ----
+
+    @Test
+    fun monthSummarySaturatesInsteadOfWrapping() {
+        val txs = listOf(
+            tx(1, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 3, 1), category = 7),
+            tx(2, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 3, 2), category = 7),
+            tx(3, TxType.INCOME, Long.MAX_VALUE, day(2026, 3, 3), category = 5),
+            tx(4, TxType.INCOME, Long.MAX_VALUE, day(2026, 3, 4), category = 5),
+        )
+        val s = Reports.monthSummary(txs, YearMonth.of(2026, 3))
+        assertEquals(Long.MAX_VALUE, s.expenseMinor)
+        assertEquals(Long.MAX_VALUE, s.incomeMinor)
+        assertEquals(mapOf<Long?, Long>(7L to Long.MAX_VALUE), s.expenseByCategory)
+        assertEquals(mapOf<Long?, Long>(5L to Long.MAX_VALUE), s.incomeByCategory)
+    }
+
+    @Test
+    fun balancesSaturateAtBothLimits() {
+        val accounts = listOf(AccountRecord(1, "Cash", AccountType.CASH))
+        val expenses = listOf(
+            tx(1, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 1, 1)),
+            tx(2, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 1, 2)),
+        )
+        assertEquals(mapOf(1L to Long.MIN_VALUE), Reports.balances(accounts, expenses))
+
+        val incomes = listOf(
+            tx(1, TxType.INCOME, Long.MAX_VALUE, day(2026, 1, 1)),
+            tx(2, TxType.INCOME, Long.MAX_VALUE, day(2026, 1, 2)),
+        )
+        assertEquals(mapOf(1L to Long.MAX_VALUE), Reports.balances(accounts, incomes))
+    }
+
+    @Test
+    fun transferSaturatesOnDestination() {
+        val accounts = listOf(
+            AccountRecord(1, "Cash", AccountType.CASH, openingBalanceMinor = Long.MAX_VALUE - 5),
+            AccountRecord(2, "Bank", AccountType.BANK, openingBalanceMinor = Long.MAX_VALUE),
+        )
+        val txs = listOf(tx(1, TxType.TRANSFER, 100, day(2026, 1, 1), account = 1, to = 2))
+        assertEquals(mapOf(1L to Long.MAX_VALUE - 105, 2L to Long.MAX_VALUE), Reports.balances(accounts, txs))
+    }
+
+    @Test
+    fun monthlyTrendSaturates() {
+        val txs = listOf(
+            tx(1, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 2, 1)),
+            tx(2, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 2, 2)),
+            tx(3, TxType.INCOME, Long.MAX_VALUE, day(2026, 2, 3)),
+            tx(4, TxType.INCOME, Long.MAX_VALUE, day(2026, 2, 4)),
+        )
+        val feb = Reports.monthlyTrend(txs, YearMonth.of(2026, 2), 1).single()
+        assertEquals(Long.MAX_VALUE, feb.expenseMinor)
+        assertEquals(Long.MAX_VALUE, feb.incomeMinor)
+    }
+
+    @Test
+    fun budgetProgressSaturates() {
+        val budgets = listOf(BudgetRecord(1, categoryId = 7, amountMinor = 1000))
+        val txs = listOf(
+            tx(1, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 5, 1), category = 7),
+            tx(2, TxType.EXPENSE, Long.MAX_VALUE, day(2026, 5, 2), category = 7),
+        )
+        assertEquals(Long.MAX_VALUE, Reports.budgetProgress(budgets, txs, YearMonth.of(2026, 5)).single().spentMinor)
+    }
+
     @Test
     fun budgetProgressKeepsBudgetOrderAndIsEmptyForNoBudgets() {
         assertEquals(emptyList(), Reports.budgetProgress(emptyList(), emptyList(), YearMonth.of(2026, 5)))

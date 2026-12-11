@@ -80,6 +80,11 @@ data class RecurringRecord(
     val interval: Int = 1,
     val nextDateEpochDay: Long,
     val endDateEpochDay: Long? = null,
+    /**
+     * The day of the month a MONTHLY or YEARLY rule aims for (1..31), so that a rule on the 31st
+     * returns to the 31st after a short month. 0 means "the day of [nextDateEpochDay]".
+     */
+    val anchorDayOfMonth: Int = 0,
 )
 
 /** Everything the app knows. One of these, gzipped and encrypted, is a backup file. */

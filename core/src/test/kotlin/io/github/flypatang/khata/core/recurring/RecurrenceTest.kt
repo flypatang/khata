@@ -18,9 +18,11 @@ class RecurrenceTest {
         frequency: Frequency = Frequency.MONTHLY,
         interval: Int = 1,
         end: Long? = null,
+        anchorDayOfMonth: Int = 0,
     ) = RecurringRecord(
         id = 1, type = TxType.EXPENSE, amountMinor = 100, accountId = 1, frequency = frequency,
         interval = interval, nextDateEpochDay = next, endDateEpochDay = end,
+        anchorDayOfMonth = anchorDayOfMonth,
     )
 
     // ---- next ----
@@ -189,5 +191,111 @@ class RecurrenceTest {
         val r = Recurrence.due(rule(next = e(2026, 2, 28), interval = 2), todayEpochDay = e(2026, 8, 31))
         assertEquals(listOf(e(2026, 2, 28), e(2026, 4, 28), e(2026, 6, 28), e(2026, 8, 28)), r.dueEpochDays)
         assertEquals(e(2026, 10, 28), r.nextDateEpochDay)
+    }
+
+    @Test
+    fun anchorDayRestoresTheThirtyFirstAfterFebruary() {
+        // The persisted date is Feb 28 (clamped), but the rule was set on the 31st.
+        val r = Recurrence.due(
+            rule(next = e(2026, 2, 28), anchorDayOfMonth = 31),
+            todayEpochDay = e(2026, 5, 31),
+        )
+        assertEquals(
+            listOf(e(2026, 2, 28), e(2026, 3, 31), e(2026, 4, 30), e(2026, 5, 31)),
+            r.dueEpochDays,
+        )
+        assertEquals(e(2026, 6, 30), r.nextDateEpochDay)
+    }
+
+    @Test
+    fun anchorDayAlsoAppliesToYearly() {
+        // Anchor 29: Feb 28 in common years, Feb 29 in leap years (2028).
+        val r = Recurrence.due(
+            rule(next = e(2027, 2, 28), frequency = Frequency.YEARLY, anchorDayOfMonth = 29),
+            todayEpochDay = e(2031, 2, 28),
+        )
+        assertEquals(
+            listOf(e(2027, 2, 28), e(2028, 2, 29), e(2029, 2, 28), e(2030, 2, 28), e(2031, 2, 28)),
+            r.dueEpochDays,
+        )
+    }
+
+    @Test
+    fun persistedClampedDateKeepsAnchorAcrossRuns() {
+        // Step 1: the rule started on Jan 31 with anchor 31. Run up to Feb 28.
+        val first = Recurrence.due(
+            rule(next = e(2026, 1, 31), anchorDayOfMonth = 31),
+            todayEpochDay = e(2026, 2, 28),
+        )
+        assertEquals(listOf(e(2026, 1, 31), e(2026, 2, 28)), first.dueEpochDays)
+        assertEquals(e(2026, 3, 31), first.nextDateEpochDay)
+
+        // Step 2: the app stores the next date and runs again. Mar 31 must still be the 31st.
+        val stored = rule(next = first.nextDateEpochDay, anchorDayOfMonth = 31)
+        val second = Recurrence.due(stored, todayEpochDay = e(2026, 3, 31))
+        assertEquals(listOf(e(2026, 3, 31)), second.dueEpochDays)
+        assertEquals(e(2026, 4, 30), second.nextDateEpochDay)
+
+        // Step 3: a stored clamped date (Feb 28) with anchor 31 still advances to Mar 31, not Mar 28.
+        val clamped = Recurrence.due(
+            rule(next = e(2026, 2, 28), anchorDayOfMonth = 31),
+            todayEpochDay = e(2026, 2, 28),
+        )
+        assertEquals(e(2026, 3, 31), clamped.nextDateEpochDay)
+    }
+
+    @Test
+    fun anchorDayOutOfRangeFallsBackToStartDay() {
+        val r = Recurrence.due(
+            rule(next = e(2026, 1, 31), anchorDayOfMonth = 40),
+            todayEpochDay = e(2026, 3, 31),
+        )
+        assertEquals(listOf(e(2026, 1, 31), e(2026, 2, 28), e(2026, 3, 31)), r.dueEpochDays)
+    }
+
+    @Test
+    fun hugeIntervalIsClampedAndDoesNotThrow() {
+        val r = Recurrence.due(
+            rule(next = e(2026, 1, 1), frequency = Frequency.YEARLY, interval = 2_000_000_000),
+            todayEpochDay = e(2026, 6, 1),
+        )
+        assertEquals(listOf(e(2026, 1, 1)), r.dueEpochDays)
+        // Clamped to 1000 years, so the next occurrence is 3026.
+        assertEquals(e(3026, 1, 1), r.nextDateEpochDay)
+        assertFalse(r.finished)
+    }
+
+    @Test
+    fun maxIntDailyIntervalIsClampedToAThousandDays() {
+        val start = e(2026, 1, 1)
+        val r = Recurrence.due(
+            rule(next = start, frequency = Frequency.DAILY, interval = Int.MAX_VALUE),
+            todayEpochDay = e(2030, 1, 1),
+        )
+        assertEquals(listOf(start, start + 1000), r.dueEpochDays)
+        assertEquals(start + 2000, r.nextDateEpochDay)
+        assertFalse(r.finished)
+    }
+
+    @Test
+    fun startDateOutOfRangeIsExhaustedWithoutThrowing() {
+        val start = Long.MAX_VALUE
+        val r = Recurrence.due(rule(next = start), todayEpochDay = start)
+        assertEquals(emptyList(), r.dueEpochDays)
+        assertEquals(start, r.nextDateEpochDay)
+        assertTrue(r.finished)
+    }
+
+    @Test
+    fun arithmeticRunningOffTheCalendarKeepsWhatWasCollected() {
+        // Year 999999999 is the last year LocalDate supports. A yearly step past it must not throw.
+        val last = d(999999999, 12, 31).toEpochDay()
+        val r = Recurrence.due(
+            rule(next = last, frequency = Frequency.YEARLY, interval = 1000),
+            todayEpochDay = last,
+        )
+        assertEquals(listOf(last), r.dueEpochDays)
+        assertEquals(last, r.nextDateEpochDay)
+        assertTrue(r.finished)
     }
 }

@@ -73,4 +73,5 @@ data class RecurringEntity(
     val interval: Int = 1,
     val nextDateEpochDay: Long,
     val endDateEpochDay: Long? = null,
+    val anchorDayOfMonth: Int = 0,
 )

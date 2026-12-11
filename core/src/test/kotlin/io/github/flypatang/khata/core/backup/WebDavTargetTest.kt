@@ -11,6 +11,7 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WebDavTargetTest {
@@ -31,7 +32,7 @@ class WebDavTargetTest {
     }
 
     private fun target(path: String = "/backups/") =
-        WebDavTarget(client, server.url(path).toString(), user, password)
+        WebDavTarget(client, server.url(path).toString(), user, password, allowInsecureLan = true)
 
     private fun reply(code: Int, body: String = "") =
         MockResponse.Builder().code(code).body(body).build()
@@ -177,7 +178,7 @@ class WebDavTargetTest {
             server2.enqueue(reply(404))  // PROPFIND
             server2.enqueue(reply(201))  // MKCOL /a/
             server2.enqueue(reply(405))  // MKCOL /a/b/ already exists
-            WebDavTarget(client, server2.url("/a/b/").toString(), user, password).prepare()
+            WebDavTarget(client, server2.url("/a/b/").toString(), user, password, allowInsecureLan = true).prepare()
 
             assertEquals("PROPFIND", server2.takeRequest().method)
             val mkcolA = server2.takeRequest()
@@ -266,8 +267,122 @@ class WebDavTargetTest {
         val url = closed.url("/backups/").toString()
         closed.close()
         val e = assertFailsWith<BackupTargetException> {
-            WebDavTarget(client, url, user, password).list()
+            WebDavTarget(client, url, user, password, allowInsecureLan = true).list()
         }
         assertFalse(e.message!!.contains(password))
+    }
+
+    @Test
+    fun plainHttpToAPublicHostIsRefusedAtConstruction() {
+        assertFailsWith<BackupTargetException> {
+            WebDavTarget(client, "http://example.com/x/", user, password, allowInsecureLan = true)
+        }
+        assertFailsWith<BackupTargetException> {
+            WebDavTarget(client, "http://example.com/x/", user, password)
+        }
+    }
+
+    @Test
+    fun listingLargerThanFourMiBIsRefused() {
+        val oversized = "a".repeat(4 * 1024 * 1024 + 1)
+        server.enqueue(reply(207, oversized))
+        val e = assertFailsWith<BackupTargetException> { target().list() }
+        assertTrue(e.message!!.contains("too large"), e.message)
+    }
+
+    @Test
+    fun listingWithoutDeclaredLengthIsCappedWhileReading() {
+        val oversized = "a".repeat(4 * 1024 * 1024 + 1)
+        server.enqueue(
+            MockResponse.Builder().code(207)
+                .addHeader("Transfer-Encoding", "chunked")
+                .chunkedBody(oversized, 64 * 1024)
+                .build(),
+        )
+        assertFailsWith<BackupTargetException> { target().list() }
+    }
+
+    @Test
+    fun listIgnoresEntriesInSubfolders() {
+        val base = server.url("/backups/").toString().trimEnd('/')
+        server.enqueue(
+            reply(
+                207,
+                """<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+ <D:response><D:href>$base/khata-20261201-000000.khata</D:href>
+  <D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+ <D:response><D:href>/backups/sub/khata-20261202-000000.khata</D:href>
+  <D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+ <D:response><D:href>/backups/sub/deeper/khata-20261203-000000.khata</D:href>
+  <D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+ <D:response><D:href>/backups/khata-20261204-000000.khata/</D:href>
+  <D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>""",
+            ),
+        )
+        assertEquals(listOf("khata-20261201-000000.khata"), target().list())
+    }
+
+    @Test
+    fun failedMoveDeletesThePartFileAndFails() {
+        for (code in listOf(500, 200, 412)) {
+            server.enqueue(reply(201))   // PUT .part
+            server.enqueue(reply(code))  // MOVE
+            server.enqueue(reply(204))   // DELETE .part
+
+            val e = assertFailsWith<BackupTargetException> {
+                target().upload("khata-20261201-000000.khata", byteArrayOf(7))
+            }
+            assertTrue(e.message!!.contains("MOVE failed"), e.message)
+
+            assertEquals("PUT", take().method)
+            assertEquals("MOVE", take().method)
+            val delete = take()
+            assertEquals("DELETE", delete.method)
+            assertTrue(delete.url.encodedPath.endsWith("/backups/khata-20261201-000000.khata.part"))
+        }
+    }
+
+    @Test
+    fun sizeOfReadsGetContentLengthWithDepthZero() {
+        server.enqueue(
+            reply(
+                207,
+                """<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/backups/khata-20261201-000000.khata</D:href>
+<D:propstat><D:prop><D:getcontentlength>812</D:getcontentlength></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>""",
+            ),
+        )
+        assertEquals(812L, target().sizeOf("khata-20261201-000000.khata"))
+        val request = take()
+        assertEquals("PROPFIND", request.method)
+        assertEquals("0", request.headers["Depth"])
+        assertTrue(request.url.encodedPath.endsWith("/backups/khata-20261201-000000.khata"))
+        assertTrue(request.body!!.utf8().contains("getcontentlength"))
+    }
+
+    @Test
+    fun sizeOfIsNullWhenTheServerDoesNotSayOrRefuses() {
+        server.enqueue(reply(404))
+        assertNull(target().sizeOf("khata-20261201-000000.khata"))
+        server.enqueue(reply(405))
+        assertNull(target().sizeOf("khata-20261201-000000.khata"))
+        server.enqueue(reply(207, "<D:multistatus xmlns:D=\"DAV:\"><D:response/></D:multistatus>"))
+        assertNull(target().sizeOf("khata-20261201-000000.khata"))
+        server.enqueue(reply(207, "<D:multistatus xmlns:D=\"DAV:\"><D:response"))
+        assertNull(target().sizeOf("khata-20261201-000000.khata"))
+    }
+
+    @Test
+    fun sizeOfNetworkFailureThrows() {
+        val closed = MockWebServer()
+        closed.start()
+        val url = closed.url("/backups/").toString()
+        closed.close()
+        assertFailsWith<BackupTargetException> {
+            WebDavTarget(client, url, user, password, allowInsecureLan = true).sizeOf("khata-20261201-000000.khata")
+        }
     }
 }

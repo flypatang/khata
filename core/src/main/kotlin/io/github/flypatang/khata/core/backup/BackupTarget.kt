@@ -18,6 +18,9 @@ interface BackupTarget {
 
     /** Deleting a file that is already gone is not an error. */
     fun delete(name: String)
+
+    /** The stored size of [name] in bytes, or null when the target cannot tell. */
+    fun sizeOf(name: String): Long? = null
 }
 
 class BackupTargetException(message: String, cause: Throwable? = null) : Exception(message, cause)

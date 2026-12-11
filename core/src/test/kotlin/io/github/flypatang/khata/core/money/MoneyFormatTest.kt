@@ -58,6 +58,51 @@ class MoneyFormatTest {
     }
 
     @Test
+    fun commaGroupingMustBeInThrees() {
+        assertEquals(1234567L * 100, MoneyFormat.parseMinor("1,234,567"))
+        assertEquals(123450L, MoneyFormat.parseMinor("1,234.50"))
+        assertEquals(1234L * 100, MoneyFormat.parseMinor("1,234"))
+        assertNull(MoneyFormat.parseMinor("1,5"))
+        assertNull(MoneyFormat.parseMinor("12,34"))
+        assertNull(MoneyFormat.parseMinor("1,2345"))
+        assertNull(MoneyFormat.parseMinor("1,234,56"))
+        assertNull(MoneyFormat.parseMinor("1,,0"))
+        assertNull(MoneyFormat.parseMinor(",1"))
+        assertNull(MoneyFormat.parseMinor("1,"))
+        assertNull(MoneyFormat.parseMinor("1234,567"))
+    }
+
+    @Test
+    fun spaceGroupingMustBeInThrees() {
+        assertEquals(1234567L * 100, MoneyFormat.parseMinor("1 234 567"))
+        assertNull(MoneyFormat.parseMinor("1 5"))
+        assertNull(MoneyFormat.parseMinor("1  000"))
+        assertNull(MoneyFormat.parseMinor("12 34"))
+        assertNull(MoneyFormat.parseMinor("1 2345"))
+    }
+
+    @Test
+    fun mixingGroupingSeparatorsIsRejected() {
+        assertNull(MoneyFormat.parseMinor("1,234 567"))
+        assertNull(MoneyFormat.parseMinor("1 234,567"))
+    }
+
+    @Test
+    fun surroundingWhitespaceIsIgnoredIncludingNbsp() {
+        assertEquals(500L, MoneyFormat.parseMinor("  5  "))
+        assertEquals(500L, MoneyFormat.parseMinor(" 5 "))
+        assertEquals(-123450L, MoneyFormat.parseMinor(" -1,234.50\t"))
+        assertNull(MoneyFormat.parseMinor("   "))
+        assertNull(MoneyFormat.parseMinor("1   2"))
+    }
+
+    @Test
+    fun maxAmountIsTenToTheFifteenthMinorUnits() {
+        assertEquals(1_000_000_000_000_000L, MoneyFormat.MAX_AMOUNT_MINOR)
+        assertEquals(MoneyFormat.MAX_AMOUNT_MINOR, MoneyFormat.parseMinor("10,000,000,000,000.00"))
+    }
+
+    @Test
     fun rejectsMoreFractionDigitsThanAllowed() {
         assertNull(MoneyFormat.parseMinor("1.001", fractionDigits = 2))
         assertNull(MoneyFormat.parseMinor("1.5", fractionDigits = 0))

@@ -6,8 +6,11 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.format.ResolverStyle
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -15,14 +18,19 @@ import java.util.zip.GZIPOutputStream
 object BackupCodec {
     const val EXTENSION = ".khata"
 
+    /** The largest backup file a target will download. */
+    const val MAX_BACKUP_BYTES = 128L * 1024 * 1024
+
     private const val MAX_UNCOMPRESSED_BYTES = 256L * 1024 * 1024
+    private const val NAME_PREFIX = "khata-"
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    private val FILE_NAME_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+    private val FILE_NAME_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuuMMdd-HHmmss")
+        .withResolverStyle(ResolverStyle.STRICT)
     private val FILE_NAME_REGEX = Regex("khata-[0-9]{8}-[0-9]{6}\\.khata")
 
     fun encode(
@@ -67,8 +75,19 @@ object BackupCodec {
         return "khata-$time$EXTENSION"
     }
 
-    /** True only for exactly the shape [fileName] produces. */
-    fun isBackupFileName(name: String): Boolean = FILE_NAME_REGEX.matches(name)
+    /** True only for exactly the shape [fileName] produces, with a real calendar date and time. */
+    fun isBackupFileName(name: String): Boolean = timestampOfName(name) != null
+
+    /** Epoch millis (UTC) of the timestamp in a backup file name, or null when it is not one. */
+    internal fun timestampOfName(name: String): Long? {
+        if (!FILE_NAME_REGEX.matches(name)) return null
+        val stamp = name.substring(NAME_PREFIX.length, NAME_PREFIX.length + 15)
+        return try {
+            LocalDateTime.parse(stamp, FILE_NAME_TIME).toInstant(ZoneOffset.UTC).toEpochMilli()
+        } catch (e: DateTimeParseException) {
+            null
+        }
+    }
 
     private fun gunzip(bytes: ByteArray): ByteArray {
         try {

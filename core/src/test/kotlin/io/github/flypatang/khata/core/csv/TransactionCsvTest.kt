@@ -317,6 +317,102 @@ class TransactionCsvTest {
         assertEquals(1, result.errors.size)
     }
 
+    private val header = "date,type,amount,account,to_account,category,payee,note\n"
+
+    @Test
+    fun guardRoundTripsForHostileNotesThroughExportAndParse() {
+        val hostile = listOf(
+            "=1+1", "'=1", "''=1", "'-x", "\t=1", "\r=1", "'", "''", "-5", "@x", "plain", "",
+            "+", "'''", "'x", "=", "\"quoted\"", "a=b", "'@x",
+        )
+        for (value in hostile) {
+            val text = TransactionCsv.export(
+                snapshot(tx(1, TxType.EXPENSE, 100, category = 10, note = value)),
+                2,
+            )
+            val result = TransactionCsv.parse(text, 2)
+            assertEquals(emptyList(), result.errors, "errors for '$value'")
+            assertEquals(value, result.rows.single().note, "round trip of '$value'")
+        }
+    }
+
+    @Test
+    fun guardPrefixesFormulaStartsAndQuoteRunsThatWouldBeAmbiguous() {
+        val text = TransactionCsv.export(
+            snapshot(
+                tx(1, TxType.EXPENSE, 100, category = 10, note = "'=1"),
+                tx(2, TxType.EXPENSE, 100, category = 10, note = "''=1"),
+                tx(3, TxType.EXPENSE, 100, category = 10, note = "'x"),
+            ),
+            2,
+        )
+        // Export is newest first, so the ids 3, 2, 1 come out in that order.
+        val notes = text.lines().drop(1).filter { it.isNotEmpty() }.map { it.substringAfterLast(',') }
+        assertEquals(listOf("'x", "'''=1", "''=1"), notes)
+    }
+
+    @Test
+    fun blankLinesAreSkippedWithoutErrors() {
+        val result = TransactionCsv.parse(
+            header + "\n2026-12-11,EXPENSE,1.00,Cash,,,ok,\n\n\n2026-12-11,EXPENSE,2.00,Cash,,,ok2,\n\n",
+            2,
+        )
+        assertEquals(emptyList(), result.errors)
+        assertEquals(listOf("ok", "ok2"), result.rows.map { it.payee })
+    }
+
+    @Test
+    fun blankLineStillCountsTowardLineNumbers() {
+        val result = TransactionCsv.parse(header + "\n2026-12-11,SPEND,1.00,Cash,,,,\n", 2)
+        assertEquals(1, result.errors.size)
+        assertTrue(result.errors.single().startsWith("Line 3: "), result.errors.single())
+    }
+
+    @Test
+    fun amountAboveMaximumIsRejected() {
+        val text = header +
+            "2026-12-11,EXPENSE,10000000000000.00,Cash,,,max,\n" +
+            "2026-12-11,EXPENSE,10000000000000.01,Cash,,,too-big,\n"
+        val result = TransactionCsv.parse(text, 2)
+        assertEquals(listOf("max"), result.rows.map { it.payee })
+        assertEquals(1, result.errors.size)
+        assertTrue(result.errors.single().contains("amount too large"), result.errors.single())
+    }
+
+    @Test
+    fun yearOutsideOneThousandNineHundredToTwoThousandTwoHundredIsRejected() {
+        val text = header +
+            "1900-01-01,EXPENSE,1.00,Cash,,,lo,\n" +
+            "1899-12-31,EXPENSE,1.00,Cash,,,too-early,\n" +
+            "2200-12-31,EXPENSE,1.00,Cash,,,hi,\n" +
+            "2201-01-01,EXPENSE,1.00,Cash,,,too-late,\n"
+        val result = TransactionCsv.parse(text, 2)
+        assertEquals(listOf("lo", "hi"), result.rows.map { it.payee })
+        assertEquals(2, result.errors.size)
+        assertTrue(result.errors[0].startsWith("Line 3: "), result.errors[0])
+        assertTrue(result.errors[1].startsWith("Line 5: "), result.errors[1])
+    }
+
+    @Test
+    fun toAccountIsClearedForNonTransferRows() {
+        val row = parseOk(header + "2026-12-11,EXPENSE,1.00,Cash,HDFC,Food,,\n").single()
+        assertEquals("", row.toAccount)
+        assertEquals("Food", row.category)
+    }
+
+    @Test
+    fun categoryIsClearedForTransferRows() {
+        val row = parseOk(header + "2026-12-11,TRANSFER,1.00,Cash,HDFC,Food,,\n").single()
+        assertEquals("HDFC", row.toAccount)
+        assertEquals("", row.category)
+    }
+
+    @Test
+    fun quotedFieldWithStrayQuoteParsesAsLiteral() {
+        val row = parseOk(header + "2026-12-11,EXPENSE,1.00,Cash,,,5\" nail,\n").single()
+        assertEquals("5\" nail", row.payee)
+    }
+
     @Test
     fun wrongFieldCountIsAnError() {
         val result = TransactionCsv.parse(

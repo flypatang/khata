@@ -61,6 +61,36 @@ class CsvTest {
     }
 
     @Test
+    fun quoteInsideUnquotedFieldIsLiteral() {
+        assertEquals(listOf(listOf("a", "5\" nail", "b")), Csv.parse("a,5\" nail,b\n"))
+        assertEquals(listOf(listOf("say \"hi\"")), Csv.parse("say \"hi\"\n"))
+    }
+
+    @Test
+    fun quoteAfterAQuotedFieldStartIsLiteral() {
+        assertEquals(listOf(listOf("x\"y")), Csv.parse("\"x\"\"y\"\n"))
+        assertEquals(listOf(listOf("ab", "c")), Csv.parse("\"a\"b,c\n"))
+    }
+
+    @Test
+    fun charactersAfterClosingQuoteAreAppended() {
+        assertEquals(listOf(listOf("ab", "c")), Csv.parse("\"a\"b,c\n"))
+        assertEquals(listOf(listOf("a b c", "d")), Csv.parse("\"a\" b c,d\n"))
+    }
+
+    @Test
+    fun unterminatedQuoteRunsToEndOfInput() {
+        assertEquals(listOf(listOf("abc,def\nxyz")), Csv.parse("\"abc,def\nxyz"))
+        assertEquals(listOf(listOf("a", "b,c\nd\n")), Csv.parse("a,\"b,c\nd\n"))
+        assertEquals(listOf(listOf("")), Csv.parse("\""))
+    }
+
+    @Test
+    fun quoteAtStartOfFieldAfterCommaStillOpensQuote() {
+        assertEquals(listOf(listOf("a", "b,c")), Csv.parse("a,\"b,c\"\n"))
+    }
+
+    @Test
     fun writeQuotesOnlyWhenNeeded() {
         assertEquals("plain,\"a,b\",\"q\"\"q\",\"l1\nl2\"\n",
             Csv.write(listOf(listOf("plain", "a,b", "q\"q", "l1\nl2"))))

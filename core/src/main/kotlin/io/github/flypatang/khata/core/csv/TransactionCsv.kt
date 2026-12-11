@@ -17,13 +17,18 @@ data class CsvImportResult(val rows: List<CsvTransaction>, val errors: List<Stri
 object TransactionCsv {
     val HEADER = listOf("date", "type", "amount", "account", "to_account", "category", "payee", "note")
 
-    private const val FORMULA_CHARS = "=+-@"
+    /** Characters that make a spreadsheet treat a cell as a formula (tab and CR are included
+     *  because some programs strip them and then evaluate what follows). */
+    private const val FORMULA_CHARS = "=+-@\t\r"
+
+    private const val MIN_YEAR = 1900
+    private const val MAX_YEAR = 2200
 
     /** One row per transaction, newest first. date is ISO (2026-12-11), type is the enum name,
      *  amount is MoneyFormat.formatMinor without grouping. Names come from the snapshot's accounts
-     *  and categories; a missing reference becomes "". Fields that start with = + - @ are
-     *  prefixed with a single quote (') so a spreadsheet does not run them as formulas; this
-     *  applies to the account, to_account, category, payee and note columns only. */
+     *  and categories; a missing reference becomes "". Fields that start with = + - @ tab or CR
+     *  are prefixed with a single quote (') so a spreadsheet does not run them as formulas (see
+     *  [guard]); this applies to the account, to_account, category, payee and note columns only. */
     fun export(snapshot: Snapshot, fractionDigits: Int): String {
         val accountNames = snapshot.accounts.associate { it.id to it.name }
         val categoryNames = snapshot.categories.associate { it.id to it.name }
@@ -45,9 +50,12 @@ object TransactionCsv {
         return Csv.write(listOf(HEADER) + body)
     }
 
-    /** Reads what export wrote. The first row must be HEADER (case-insensitive). A bad row adds
-     *  "Line N: reason" to errors and is skipped. Amount must be positive. A TRANSFER needs a
-     *  to_account that differs from account. Strips the leading quote that export added. */
+    /** Reads what export wrote. The first row must be HEADER (case-insensitive). Blank lines are
+     *  skipped silently. A bad row adds "Line N: reason" to errors and is skipped. Amount must be
+     *  positive and at most MoneyFormat.MAX_AMOUNT_MINOR. The date year must be 1900 to 2200.
+     *  Account is required. A TRANSFER needs a to_account that differs from account; for other
+     *  types to_account is ignored and returned as "", and for TRANSFER the category is "".
+     *  Strips the leading quote that export added. */
     fun parse(text: String, fractionDigits: Int): CsvImportResult {
         // Spreadsheet programs often write a byte order mark at the start of a CSV file.
         val records = Csv.parse(text.removePrefix("﻿"))
@@ -65,6 +73,8 @@ object TransactionCsv {
         val errors = mutableListOf<String>()
         // Line N counts CSV records, so the header is line 1.
         for (index in 1 until records.size) {
+            // A blank line is a record with one empty field.
+            if (records[index].size == 1 && records[index][0].isEmpty()) continue
             try {
                 rows.add(parseRow(records[index], fractionDigits))
             } catch (e: RowError) {
@@ -80,40 +90,53 @@ object TransactionCsv {
         if (f.size != HEADER.size) {
             throw RowError("expected ${HEADER.size} fields, found ${f.size}")
         }
-        val date = try {
-            LocalDate.parse(f[0].trim()).toEpochDay()
+        val parsedDate = try {
+            LocalDate.parse(f[0].trim())
         } catch (e: DateTimeException) {
             throw RowError("invalid date '${f[0]}'")
+        }
+        if (parsedDate.year !in MIN_YEAR..MAX_YEAR) {
+            throw RowError("date '${f[0]}' is outside $MIN_YEAR to $MAX_YEAR")
         }
         val type = TxType.values().firstOrNull { it.name == f[1].trim().uppercase() }
             ?: throw RowError("invalid type '${f[1]}'")
         val amount = MoneyFormat.parseMinor(f[2].trim(), fractionDigits)
             ?: throw RowError("invalid amount '${f[2]}'")
         if (amount <= 0) throw RowError("amount must be positive")
+        if (amount > MoneyFormat.MAX_AMOUNT_MINOR) throw RowError("amount too large")
         val account = unguard(f[3])
         if (account.isBlank()) throw RowError("account is required")
-        val toAccount = unguard(f[4])
-        if (type == TxType.TRANSFER) {
+        val isTransfer = type == TxType.TRANSFER
+        val toAccount = if (isTransfer) unguard(f[4]) else ""
+        if (isTransfer) {
             if (toAccount.isBlank()) throw RowError("a transfer needs a to_account")
             if (toAccount == account) throw RowError("to_account must differ from account")
         }
         return CsvTransaction(
-            dateEpochDay = date,
+            dateEpochDay = parsedDate.toEpochDay(),
             type = type,
             amountMinor = amount,
             account = account,
             toAccount = toAccount,
-            category = unguard(f[5]),
+            category = if (isTransfer) "" else unguard(f[5]),
             payee = unguard(f[6]),
             note = unguard(f[7]),
         )
     }
 
-    private fun guard(value: String): String =
-        if (value.isNotEmpty() && value[0] in FORMULA_CHARS) "'$value" else value
+    /** True when a value needs the guard quote: it starts with a formula character, or with a
+     *  quote followed by a formula character or another quote. The last case is needed so that
+     *  "'=1" and "''=1" do not both encode to "''=1" (which would make guard non-invertible). */
+    private fun needsGuard(value: String): Boolean {
+        if (value.isEmpty()) return false
+        if (value[0] in FORMULA_CHARS) return true
+        return value[0] == '\'' && value.length > 1 && (value[1] in FORMULA_CHARS || value[1] == '\'')
+    }
 
-    /** Reverses [guard] only when the quote is the one it added: a quote followed by a formula
-     *  character. Other leading quotes are kept as typed. */
+    private fun guard(value: String): String = if (needsGuard(value)) "'$value" else value
+
+    /** Reverses [guard]: removes one leading quote when the rest of the value needs a guard.
+     *  For every string x, unguard(guard(x)) == x. */
     private fun unguard(value: String): String =
-        if (value.length >= 2 && value[0] == '\'' && value[1] in FORMULA_CHARS) value.substring(1) else value
+        if (value.length > 1 && value[0] == '\'' && needsGuard(value.substring(1))) value.substring(1) else value
 }

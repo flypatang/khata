@@ -46,6 +46,8 @@ object WebDavUrlPolicy {
         val match = IPV4.matchEntire(host) ?: return false
         val o = match.groupValues.drop(1).map { it.toIntOrNull() ?: return false }
         if (o.any { it > 255 }) return false
+        // A leading zero makes libc read the octet as octal (010 is 8), so 010.1.2.3 is not 10.1.2.3.
+        if (match.groupValues.drop(1).any { it.length > 1 && it.startsWith("0") }) return false
         return o[0] == 10 ||
             o[0] == 127 ||
             (o[0] == 172 && o[1] in 16..31) ||

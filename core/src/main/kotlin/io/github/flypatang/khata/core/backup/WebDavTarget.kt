@@ -8,7 +8,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.xml.sax.ErrorHandler
 import org.xml.sax.InputSource
@@ -23,6 +25,7 @@ import javax.xml.XMLConstants
 
 /**
  * [baseUrl] is the folder that holds the backups; a trailing slash is added if missing.
+ * The address must pass [WebDavUrlPolicy]; otherwise the constructor throws [BackupTargetException].
  * Sends HTTP Basic credentials preemptively. Redirects are never followed, so credentials are
  * never sent to a second host or after an https -> http downgrade. A 3xx is an error.
  */
@@ -31,7 +34,12 @@ class WebDavTarget(
     baseUrl: String,
     username: String,
     password: String,
+    allowInsecureLan: Boolean = false,
 ) : BackupTarget {
+
+    init {
+        WebDavUrlPolicy.validate(baseUrl, allowInsecureLan)?.let { throw BackupTargetException(it) }
+    }
 
     private val http: OkHttpClient = client.newBuilder()
         .followRedirects(false)
@@ -57,7 +65,7 @@ class WebDavTarget(
     override fun list(): List<String> {
         val xml = exchange("PROPFIND", folder, PROPFIND_BODY, mapOf("Depth" to "1")) { response ->
             if (!response.isSuccessful) throw failure("PROPFIND", response.code)
-            response.body.string()
+            readCapped(response.body, MAX_LISTING_BYTES, "file listing").toString(Charsets.UTF_8)
         }
         return parseListing(xml)
     }
@@ -68,37 +76,72 @@ class WebDavTarget(
         val body = bytes.toRequestBody(OCTET_STREAM)
 
         put(partUrl, body)
-        val moved = exchange(
-            "MOVE", partUrl, null,
-            mapOf("Destination" to finalUrl.toString(), "Overwrite" to "T"),
-        ) { it.code }
-        when {
-            moved.isOk() -> Unit
-            moved == 405 || moved == 501 -> {
+        val moved = try {
+            exchange(
+                "MOVE", partUrl, null,
+                mapOf("Destination" to finalUrl.toString(), "Overwrite" to "T"),
+            ) { it.code }
+        } catch (e: BackupTargetException) {
+            deleteQuietly(partUrl)
+            throw e
+        }
+        when (moved) {
+            201, 204 -> Unit
+            405, 501 -> {
                 // The server has no MOVE: write the final name directly, then drop the partial copy.
                 put(finalUrl, body)
-                try {
-                    deleteUrl(partUrl)
-                } catch (e: BackupTargetException) {
-                    // The backup itself is in place; a leftover .part file is harmless.
-                }
+                deleteQuietly(partUrl)
             }
-            else -> throw failure("MOVE", moved)
+            else -> {
+                deleteQuietly(partUrl)
+                throw failure("MOVE", moved)
+            }
         }
     }
 
     override fun download(name: String): ByteArray {
         return exchange("GET", fileUrl(name), null, emptyMap()) { response ->
             if (!response.isSuccessful) throw failure("GET", response.code)
-            response.body.bytes()
+            readCapped(response.body, BackupCodec.MAX_BACKUP_BYTES, "backup")
         }
     }
 
     override fun delete(name: String) = deleteUrl(fileUrl(name))
 
+    /**
+     * PROPFIND Depth 0 on the file for getcontentlength. Null when the server does not say
+     * (non-207 status, no or unreadable length). IO failures throw [BackupTargetException].
+     */
+    override fun sizeOf(name: String): Long? {
+        val xml = exchange("PROPFIND", fileUrl(name), PROPFIND_SIZE_BODY, mapOf("Depth" to "0")) { response ->
+            if (response.code != 207) null
+            else readCapped(response.body, MAX_LISTING_BYTES, "file listing").toString(Charsets.UTF_8)
+        } ?: return null
+        val document = try {
+            parseXml(xml)
+        } catch (e: BackupTargetException) {
+            return null
+        }
+        val lengths = document.getElementsByTagNameNS(DAV_NS, "getcontentlength")
+        for (i in 0 until lengths.length) {
+            val value = lengths.item(i).textContent?.trim()?.toLongOrNull()
+            if (value != null && value >= 0) return value
+        }
+        return null
+    }
+
     private fun deleteUrl(url: HttpUrl) {
         val code = exchange("DELETE", url, null, emptyMap()) { it.code }
         if (!code.isOk() && code != 404) throw failure("DELETE", code)
+    }
+
+    /** Best-effort cleanup: errors are ignored. */
+    private fun deleteQuietly(url: HttpUrl) {
+        try {
+            deleteUrl(url)
+        } catch (e: BackupTargetException) {
+            // A leftover .part file is harmless.
+        }
     }
 
     private fun put(url: HttpUrl, body: RequestBody) {
@@ -128,7 +171,7 @@ class WebDavTarget(
         url: HttpUrl,
         body: RequestBody?,
         headers: Map<String, String>,
-        block: (Response) -> T,
+        block: (okhttp3.Response) -> T,
     ): T {
         val request = Request.Builder()
             .url(url)
@@ -143,6 +186,20 @@ class WebDavTarget(
         }
     }
 
+    /** Reads the whole body, failing as soon as it is larger than [cap] bytes. */
+    private fun readCapped(body: ResponseBody, cap: Long, what: String): ByteArray {
+        val message = "The server sent a $what that is too large"
+        if (body.contentLength() > cap) throw BackupTargetException(message)
+        val source = body.source()
+        val buffer = Buffer()
+        while (true) {
+            val read = source.read(buffer, READ_CHUNK_BYTES)
+            if (read == -1L) break
+            if (buffer.size > cap) throw BackupTargetException(message)
+        }
+        return buffer.readByteArray()
+    }
+
     private fun Int.isOk(): Boolean = this in 200..299
 
     private fun failure(method: String, code: Int): BackupTargetException = when (code) {
@@ -153,23 +210,13 @@ class WebDavTarget(
     }
 
     /**
-     * The names of the plain files in a PROPFIND multistatus. Collections, the folder itself and
-     * anything outside the folder are skipped. Refuses any document that declares a DTD.
+     * The names of the plain files directly inside the folder in a PROPFIND multistatus.
+     * Collections, the folder itself, entries in subfolders and anything outside the folder are
+     * skipped.
      */
     private fun parseListing(xml: String): List<String> {
-        if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
-            throw BackupTargetException("The WebDAV server's file listing contains a DTD, which is refused")
-        }
-        val document = try {
-            secureDocumentBuilder().parse(InputSource(StringReader(xml)))
-        } catch (e: ParserConfigurationException) {
-            throw BackupTargetException("Could not read the WebDAV server's file listing", e)
-        } catch (e: SAXException) {
-            throw BackupTargetException("Could not read the WebDAV server's file listing", e)
-        } catch (e: IOException) {
-            throw BackupTargetException("Could not read the WebDAV server's file listing", e)
-        }
-
+        val document = parseXml(xml)
+        val folderDepth = segmentsOf(folder).size
         val names = mutableListOf<String>()
         val responses = document.getElementsByTagNameNS(DAV_NS, "response")
         for (i in 0 until responses.length) {
@@ -181,11 +228,29 @@ class WebDavTarget(
             if (resolved.scheme != folder.scheme || resolved.host != folder.host || resolved.port != folder.port) continue
             if (!resolved.encodedPath.startsWith(folder.encodedPath)) continue
             if (resolved.encodedPath.endsWith("/")) continue
-            val name = resolved.pathSegments.last()
+            val segments = segmentsOf(resolved)
+            if (segments.size != folderDepth + 1) continue // only direct children of the folder
+            val name = segments.last()
             if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')) continue
             names += name
         }
         return names
+    }
+
+    /** Parses a WebDAV reply with the hardened parser. Refuses any document that declares a DTD. */
+    private fun parseXml(xml: String): Document {
+        if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
+            throw BackupTargetException("The WebDAV server's reply contains a DTD, which is refused")
+        }
+        return try {
+            secureDocumentBuilder().parse(InputSource(StringReader(xml)))
+        } catch (e: ParserConfigurationException) {
+            throw BackupTargetException("Could not read the WebDAV server's reply", e)
+        } catch (e: SAXException) {
+            throw BackupTargetException("Could not read the WebDAV server's reply", e)
+        } catch (e: IOException) {
+            throw BackupTargetException("Could not read the WebDAV server's reply", e)
+        }
     }
 
     private fun secureDocumentBuilder(): DocumentBuilder {
@@ -225,12 +290,20 @@ class WebDavTarget(
         return builder
     }
 
+    /** Path segments without the empty segment a trailing slash leaves behind. */
+    private fun segmentsOf(url: HttpUrl): List<String> = url.pathSegments.dropLastWhile { it.isEmpty() }
+
     private companion object {
         const val DAV_NS = "DAV:"
+        const val MAX_LISTING_BYTES = 4L * 1024 * 1024
+        const val READ_CHUNK_BYTES = 8192L
         val OCTET_STREAM = "application/octet-stream".toMediaType()
-        val PROPFIND_BODY: RequestBody = (
+        val PROPFIND_BODY: RequestBody = propfindBody("<d:resourcetype/>")
+        val PROPFIND_SIZE_BODY: RequestBody = propfindBody("<d:getcontentlength/>")
+
+        fun propfindBody(prop: String): RequestBody = (
             """<?xml version="1.0" encoding="utf-8"?>""" +
-                """<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"""
+                """<d:propfind xmlns:d="DAV:"><d:prop>$prop</d:prop></d:propfind>"""
             ).toRequestBody("application/xml; charset=utf-8".toMediaType())
     }
 }

@@ -50,6 +50,15 @@ class WebDavUrlPolicyTest {
     }
 
     @Test
+    fun octetsWithLeadingZerosAreNotPrivateLan() {
+        for (host in listOf("010.1.2.3", "172.016.0.1", "192.168.01.5", "127.00.0.1", "10.0.0.01")) {
+            refused("http://$host/dav/", allowInsecureLan = true)
+        }
+        ok("http://10.0.0.0/dav/", allowInsecureLan = true)
+        ok("http://192.168.0.5/dav/", allowInsecureLan = true)
+    }
+
+    @Test
     fun otherSchemesAreRefused() {
         refused("ftp://192.168.1.5/dav/", allowInsecureLan = true)
         refused("ftp://example.com/dav/")
