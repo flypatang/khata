@@ -24,6 +24,7 @@ import io
 import json
 import os
 import sys
+import zlib
 
 MAGIC = b"KHATA1\n"
 FORMAT_VERSION = 1
@@ -78,8 +79,8 @@ def decrypt_backup(blob: bytes, passphrase: str) -> bytes:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
             data = gz.read(MAX_PLAINTEXT + 1)
-    except (OSError, EOFError) as exc:
-        raise BackupFormatError(f"decrypted data is not valid gzip: {exc}")
+    except (OSError, EOFError, zlib.error) as exc:
+        raise BackupFormatError(f"not a valid Khata backup (damaged): decompression failed ({exc})")
     if len(data) > MAX_PLAINTEXT:
         raise BackupFormatError("decompressed backup exceeds 256 MiB")
     return data
@@ -113,6 +114,11 @@ def main(argv=None) -> int:
     passphrase = os.environ.get("KHATA_PASSPHRASE")
     if passphrase is None:
         passphrase = getpass.getpass("Backup passphrase: ")
+    try:
+        passphrase.encode("utf-8")  # checked here so the failure is reported, not raised
+    except UnicodeEncodeError:
+        print("error: Passphrase contains characters that cannot be encoded", file=sys.stderr)
+        return 1
 
     try:
         plaintext = decrypt_backup(blob, passphrase)

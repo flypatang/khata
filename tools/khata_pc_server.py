@@ -14,10 +14,13 @@ import binascii
 import hmac
 import http.server
 import os
+import re
 import socket
 import ssl
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 from email.utils import formatdate
 from xml.sax.saxutils import escape
@@ -27,6 +30,14 @@ MAX_BODY = 512 * 1024 * 1024
 MIN_PASSWORD = 8
 CHUNK = 64 * 1024
 REALM = "khata"
+MAX_CONCURRENT = 32          # request handlers running at once; extra connections get 503
+REQUEST_DEADLINE = 15 * 60   # seconds allowed for one request, body included; then 408
+AUTH_FAIL_LIMIT = 5          # failed attempts from one IP ...
+AUTH_FAIL_WINDOW = 300       # ... within this many seconds block that IP (429, Retry-After)
+AUTH_MAX_TRACKED = 1024      # cap on the number of IPs remembered by the auth throttle
+TEMP_PREFIX = ".put-"        # PUT writes to <TEMP_PREFIX><8 random chars><TEMP_SUFFIX> first
+TEMP_SUFFIX = ".tmp"
+_TEMP_NAME = re.compile(re.escape(TEMP_PREFIX) + "[a-z0-9_]{8}" + re.escape(TEMP_SUFFIX))
 
 
 class RequestError(Exception):
@@ -89,6 +100,68 @@ def _inside(real, root):
     return real == root or real.startswith(root + os.sep)
 
 
+def remove_stale_temp_files(root):
+    """Delete leftover PUT temp files from an earlier run. Only regular files with the exact
+    temp name are removed; symlinks and anything else are left alone. Returns the count removed."""
+    removed = 0
+    for entry in os.scandir(root):
+        if not _TEMP_NAME.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+            continue
+        try:
+            os.remove(entry.path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+class AuthThrottle:
+    """Failed Basic-auth attempts per client IP: a sliding window, lock-protected, size-capped."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failures = {}  # ip -> list of monotonic timestamps of recent failures (never empty)
+
+    @staticmethod
+    def _recent(times, now):
+        return [t for t in times if now - t < AUTH_FAIL_WINDOW]
+
+    def is_blocked(self, ip, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            times = self._recent(self._failures.get(ip, []), now)
+            if times:
+                self._failures[ip] = times
+            else:
+                self._failures.pop(ip, None)
+            return len(times) >= AUTH_FAIL_LIMIT
+
+    def record_failure(self, ip, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            if ip not in self._failures and len(self._failures) >= AUTH_MAX_TRACKED:
+                self._make_room(now)
+            times = self._recent(self._failures.get(ip, []), now)
+            times.append(now)
+            self._failures[ip] = times
+
+    def clear(self, ip):
+        with self._lock:
+            self._failures.pop(ip, None)
+
+    def _make_room(self, now):
+        # Forget expired entries; if still full, evict the IP whose newest failure is oldest.
+        for ip in list(self._failures):
+            times = self._recent(self._failures[ip], now)
+            if times:
+                self._failures[ip] = times
+            else:
+                del self._failures[ip]
+        if len(self._failures) >= AUTH_MAX_TRACKED:
+            oldest = min(self._failures, key=lambda k: self._failures[k][-1])
+            del self._failures[oldest]
+
+
 class KhataServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -102,10 +175,39 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
     # ----- plumbing -------------------------------------------------------
 
     def setup(self):
-        if getattr(self.server, "khata_tls", False):
-            self.request.settimeout(self.timeout)
-            self.request.do_handshake()
-        super().setup()
+        # The concurrency slot is taken before the TLS handshake so refused clients cost little.
+        self.khata_slot = self.server.khata_slots.acquire(blocking=False)
+        try:
+            if getattr(self.server, "khata_tls", False):
+                self.request.settimeout(self.timeout)
+                self.request.do_handshake()
+            super().setup()
+        except BaseException:
+            self._release_slot()
+            raise
+
+    def handle(self):
+        if not self.khata_slot:
+            self.close_connection = True
+            self.wfile.write(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n"
+                             b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        super().handle()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self._release_slot()
+
+    def _release_slot(self):
+        if getattr(self, "khata_slot", False):
+            self.khata_slot = False
+            self.server.khata_slots.release()
+
+    def handle_one_request(self):
+        self.khata_deadline = time.monotonic() + REQUEST_DEADLINE
+        super().handle_one_request()
 
     def log_request(self, code="-", size="-"):
         # One line per request: client, method, path, status. Headers (incl. Authorization) are never logged.
@@ -121,11 +223,11 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
         return self.server.khata_root
 
     def _authorized(self):
-        header = self.headers.get("Authorization", "")
-        if not header.startswith("Basic "):
+        scheme, sep, token = self.headers.get("Authorization", "").partition(" ")
+        if not sep or scheme.lower() != "basic":
             return False
         try:
-            raw = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+            raw = base64.b64decode(token.strip(), validate=True).decode("utf-8")
         except (ValueError, binascii.Error, UnicodeDecodeError):
             return False
         user, sep, password = raw.partition(":")
@@ -146,11 +248,22 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
 
     def _run(self, handler):
         try:
+            ip = self.client_address[0]
+            throttle = self.server.khata_throttle
+            # A blocked client is refused before its credentials are even looked at.
+            if throttle.is_blocked(ip):
+                self.close_connection = True
+                self._start(429, [("Retry-After", str(AUTH_FAIL_WINDOW))])
+                return
             if not self._authorized():
+                throttle.record_failure(ip)
                 self._start(401, [("WWW-Authenticate", f'Basic realm="{REALM}"')])
                 return
+            throttle.clear(ip)
             handler()
         except RequestError as exc:
+            if exc.status in (408, 413):
+                self.close_connection = True  # the request body was not fully read
             self._start(exc.status, exc.headers)
         except OSError as exc:
             sys.stderr.write(f"I/O error handling {self.command}: {type(exc).__name__}\n")
@@ -194,6 +307,10 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
                 for entry in sorted(os.scandir(self.root), key=lambda e: e.name):
                     if entry.name.startswith("."):
                         continue
+                    try:
+                        entry.name.encode("utf-8")
+                    except UnicodeEncodeError:
+                        continue  # undecodable file name: cannot be written into an XML href
                     path = self._existing_file(entry.name)
                     if path is None:
                         continue
@@ -253,12 +370,10 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(405)
         if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length") is None:
             raise RequestError(411)
-        try:
-            length = int(self.headers["Content-Length"])
-        except ValueError:
+        raw_length = self.headers["Content-Length"]
+        if not re.fullmatch(r"[0-9]+", raw_length):  # ASCII digits only: no sign, space or underscore
             raise RequestError(400)
-        if length < 0:
-            raise RequestError(400)
+        length = int(raw_length)
         if length > MAX_BODY:
             raise RequestError(413)
         target = os.path.join(self.root, name)
@@ -267,11 +382,13 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
         # Written to a hidden temp file in the same folder, then renamed into place, so a dropped
         # connection never leaves a truncated file under the real name. os.replace replaces a
         # symlink itself rather than following it.
-        fd, tmp = tempfile.mkstemp(prefix=".put-", suffix=".tmp", dir=self.root)
+        fd, tmp = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix=TEMP_SUFFIX, dir=self.root)
         try:
             remaining = length
             with os.fdopen(fd, "wb") as out:
                 while remaining:
+                    if time.monotonic() >= self.khata_deadline:
+                        raise RequestError(408)
                     chunk = self.rfile.read(min(CHUNK, remaining))
                     if not chunk:
                         raise RequestError(400)
@@ -302,13 +419,18 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
         path = self._existing_file(name)
         if path is None:
             raise RequestError(404)
-        st = os.stat(path)
-        self._start(200, [
-            ("Content-Type", "application/octet-stream"),
-            ("Last-Modified", formatdate(st.st_mtime, usegmt=True)),
-        ], st.st_size)
-        if send_body:
-            with open(path, "rb") as src:
+        # Open before any status line is written: if the file vanished meanwhile, this is a clean 404.
+        try:
+            src = open(path, "rb")
+        except OSError:
+            raise RequestError(404)
+        with src:
+            st = os.fstat(src.fileno())
+            self._start(200, [
+                ("Content-Type", "application/octet-stream"),
+                ("Last-Modified", formatdate(st.st_mtime, usegmt=True)),
+            ], st.st_size)
+            if send_body:
                 while True:
                     chunk = src.read(CHUNK)
                     if not chunk:
@@ -359,11 +481,14 @@ class KhataHandler(http.server.BaseHTTPRequestHandler):
 def make_server(root, user, password, host="127.0.0.1", port=0, cert=None, key=None):
     """Build (but do not start) a server for the folder [root]. Port 0 picks a free port."""
     os.makedirs(root, exist_ok=True)
+    remove_stale_temp_files(root)
     server = KhataServer((host, port), KhataHandler)
     server.khata_root = os.path.realpath(root)
     server.khata_user = user
     server.khata_password = password
     server.khata_tls = False
+    server.khata_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+    server.khata_throttle = AuthThrottle()
     if cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -424,6 +549,7 @@ def main(argv=None):
         print("Plain http: the app needs its 'allow http on my own network' option. The backup files "
               "themselves are already encrypted, so only the password travels in the clear; "
               "use --cert/--key for https.")
+        print("Recommendation: restart with --cert and --key to serve https instead of plain http.")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

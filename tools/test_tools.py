@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -323,6 +324,193 @@ class DecryptFormatTests(unittest.TestCase):
                 blob = b"KHATA1\n" + bytes([1]) + iterations.to_bytes(4, "big") + b"\0" * 40
                 with self.assertRaises(khata_decrypt.BackupFormatError):
                     khata_decrypt.decrypt_backup(blob, "pw")
+
+
+class HardeningTests(ServerTestCase):
+    def test_busy_server_answers_503(self):
+        slots = self.server.khata_slots
+        taken = 0
+        while slots.acquire(blocking=False):
+            taken += 1
+        try:
+            self.assertEqual(self.request("OPTIONS", "/khata/")[0], 503)
+        finally:
+            for _ in range(taken):
+                slots.release()
+        self.assertEqual(self.request("OPTIONS", "/khata/")[0], 200)
+
+    def test_request_past_deadline_gets_408_and_leaves_no_file(self):
+        with mock.patch.object(khata_pc_server, "REQUEST_DEADLINE", 0):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request("PUT", "/khata/slow.khata", body=b"x" * (3 * khata_pc_server.CHUNK),
+                             headers={"Authorization": self.auth})
+                self.assertEqual(conn.getresponse().status, 408)
+            finally:
+                conn.close()
+        self.assertEqual(self.listing("1"), {"/khata/": (True, None)})
+
+    def test_repeated_failures_block_ip_with_429(self):
+        bad = "Basic " + base64.b64encode(f"{USER}:nope-nope".encode()).decode()
+        for _ in range(khata_pc_server.AUTH_FAIL_LIMIT):
+            self.assertEqual(self.request("OPTIONS", "/khata/", headers={"Authorization": bad}, auth=False)[0], 401)
+        # Correct credentials are refused too while the block lasts.
+        status, headers, _ = self.request("PROPFIND", "/khata/", headers={"Depth": "0"})
+        self.assertEqual(status, 429)
+        self.assertIn(("Retry-After", "300"), headers)
+
+    def test_block_lifts_when_window_passes(self):
+        bad = "Basic " + base64.b64encode(f"{USER}:nope-nope".encode()).decode()
+        with mock.patch.object(khata_pc_server, "AUTH_FAIL_WINDOW", 0.5):
+            for _ in range(khata_pc_server.AUTH_FAIL_LIMIT):
+                self.request("OPTIONS", "/khata/", headers={"Authorization": bad}, auth=False)
+            self.assertEqual(self.request("PROPFIND", "/khata/", headers={"Depth": "0"})[0], 429)
+            time.sleep(0.6)
+            self.assertEqual(self.request("PROPFIND", "/khata/", headers={"Depth": "0"})[0], 207)
+
+    def test_successful_login_clears_failure_count(self):
+        bad = "Basic " + base64.b64encode(f"{USER}:nope-nope".encode()).decode()
+        for _ in range(khata_pc_server.AUTH_FAIL_LIMIT - 1):
+            self.request("OPTIONS", "/khata/", headers={"Authorization": bad}, auth=False)
+        self.assertEqual(self.request("PROPFIND", "/khata/", headers={"Depth": "0"})[0], 207)
+        for _ in range(khata_pc_server.AUTH_FAIL_LIMIT - 1):
+            self.assertEqual(self.request("OPTIONS", "/khata/", headers={"Authorization": bad}, auth=False)[0], 401)
+
+    def test_auth_scheme_is_case_insensitive(self):
+        token = base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+        for scheme in ("basic", "BASIC", "Basic"):
+            with self.subTest(scheme=scheme):
+                status, _, _ = self.request("PROPFIND", "/khata/", headers={
+                    "Depth": "0", "Authorization": f"{scheme} {token}"}, auth=False)
+                self.assertEqual(status, 207)
+
+    def test_content_length_must_be_plain_digits(self):
+        for value in ("1_0", "+5", "0x10", "-1", "5 5"):
+            with self.subTest(value=value):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.putrequest("PUT", "/khata/cl.khata", skip_accept_encoding=True)
+                    conn.putheader("Authorization", self.auth)
+                    conn.putheader("Content-Length", value)
+                    conn.endheaders()
+                    self.assertEqual(conn.getresponse().status, 400)
+                finally:
+                    conn.close()
+        self.assertFalse(os.path.exists(os.path.join(self.data, "cl.khata")))
+
+    def test_get_of_file_gone_after_lookup_is_clean_404(self):
+        self.put("gone.khata", b"data")
+        ghost = os.path.join(self.data, "ghost.khata")  # stands for a file deleted after the lookup
+        with mock.patch.object(khata_pc_server.KhataHandler, "_existing_file", return_value=ghost):
+            status, _, body = self.request("GET", "/khata/gone.khata")
+        self.assertEqual(status, 404)
+        self.assertEqual(body, b"")
+
+    def test_propfind_skips_names_that_are_not_utf8(self):
+        self.put("ok.khata", b"1")
+        with open(os.path.join(self.data, "bad\udcffname.khata"), "wb") as f:
+            f.write(b"2")
+        entries = self.listing("1")
+        self.assertEqual(list(entries), ["/khata/", "/khata/ok.khata"])
+
+
+class AuthThrottleTests(unittest.TestCase):
+    def test_limit_and_window(self):
+        throttle = khata_pc_server.AuthThrottle()
+        with mock.patch.object(khata_pc_server, "AUTH_FAIL_LIMIT", 3), \
+                mock.patch.object(khata_pc_server, "AUTH_FAIL_WINDOW", 10):
+            for now in (0, 1, 2):
+                throttle.record_failure("a", now)
+            self.assertTrue(throttle.is_blocked("a", 3))
+            self.assertFalse(throttle.is_blocked("b", 3))
+            self.assertFalse(throttle.is_blocked("a", 12))  # the failure at t=0 has aged out
+
+    def test_success_clears(self):
+        throttle = khata_pc_server.AuthThrottle()
+        with mock.patch.object(khata_pc_server, "AUTH_FAIL_LIMIT", 2):
+            throttle.record_failure("a", 0)
+            throttle.record_failure("a", 1)
+            self.assertTrue(throttle.is_blocked("a", 2))
+            throttle.clear("a")
+            self.assertFalse(throttle.is_blocked("a", 2))
+
+    def test_size_is_capped_and_oldest_evicted(self):
+        throttle = khata_pc_server.AuthThrottle()
+        with mock.patch.object(khata_pc_server, "AUTH_MAX_TRACKED", 2), \
+                mock.patch.object(khata_pc_server, "AUTH_FAIL_WINDOW", 100):
+            throttle.record_failure("a", 0)
+            throttle.record_failure("b", 1)
+            throttle.record_failure("c", 2)
+            self.assertEqual(set(throttle._failures), {"b", "c"})
+
+    def test_expired_entries_are_pruned_before_eviction(self):
+        throttle = khata_pc_server.AuthThrottle()
+        with mock.patch.object(khata_pc_server, "AUTH_MAX_TRACKED", 2), \
+                mock.patch.object(khata_pc_server, "AUTH_FAIL_WINDOW", 10):
+            throttle.record_failure("a", 0)
+            throttle.record_failure("b", 1)
+            throttle.record_failure("c", 20)
+            self.assertEqual(set(throttle._failures), {"c"})
+
+
+class StaleTempStartupTests(unittest.TestCase):
+    def test_stale_temp_files_removed_on_start(self):
+        base = tempfile.mkdtemp(prefix="khata-test-")
+        self.addCleanup(shutil.rmtree, base, True)
+        data = os.path.join(base, "data")
+        os.makedirs(data)
+        outside = os.path.join(base, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("keep")
+        for name in (".put-abcd_123.tmp", ".put-abcdefgh.tmp.bak", ".put-short.tmp", "keep.khata"):
+            with open(os.path.join(data, name), "w") as f:
+                f.write("x")
+        os.mkdir(os.path.join(data, ".put-dirnamez.tmp"))
+        os.symlink(outside, os.path.join(data, ".put-zzzzzzzz.tmp"))
+
+        khata_pc_server.make_server(data, USER, PASSWORD, "127.0.0.1", 0).server_close()
+
+        self.assertFalse(os.path.exists(os.path.join(data, ".put-abcd_123.tmp")))
+        for name in (".put-abcdefgh.tmp.bak", ".put-short.tmp", "keep.khata", ".put-dirnamez.tmp"):
+            self.assertTrue(os.path.exists(os.path.join(data, name)), name)
+        self.assertTrue(os.path.islink(os.path.join(data, ".put-zzzzzzzz.tmp")))
+        with open(outside) as f:
+            self.assertEqual(f.read(), "keep")
+
+
+class DecryptHardeningTests(unittest.TestCase):
+    """Runs without the cryptography package: AES-GCM is replaced by a pass-through."""
+
+    class FakeAESGCM:
+        def __init__(self, key):
+            pass
+
+        def decrypt(self, nonce, data, aad):
+            return data
+
+    def setUp(self):
+        patcher = mock.patch.object(khata_decrypt, "AESGCM", self.FakeAESGCM)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_damaged_deflate_stream_is_a_format_error(self):
+        header = b"KHATA1\n" + bytes([1]) + (100_000).to_bytes(4, "big") + bytes(28)
+        bad_gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" + b"\xff" * 20  # invalid deflate block
+        with self.assertRaises(khata_decrypt.BackupFormatError) as ctx:
+            khata_decrypt.decrypt_backup(header + bad_gzip, "pw")
+        self.assertIn("damaged", str(ctx.exception))
+
+    def test_unencodable_passphrase_is_reported(self):
+        base = tempfile.mkdtemp(prefix="khata-test-")
+        self.addCleanup(shutil.rmtree, base, True)
+        path = os.path.join(base, "x.khata")
+        with open(path, "wb") as f:
+            f.write(b"x" * 100)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"KHATA_PASSPHRASE": "bad\udcffpass"}), mock.patch("sys.stderr", out):
+            rc = khata_decrypt.main([path])
+        self.assertEqual(rc, 1)
+        self.assertIn("Passphrase contains characters that cannot be encoded", out.getvalue())
 
 
 if __name__ == "__main__":
