@@ -94,3 +94,7 @@ python3 tools/test_tools.py     # PC tools
 
 The design, the backup file format and the module contracts are in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## License
+
+[MIT](LICENSE)
