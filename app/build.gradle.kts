@@ -14,8 +14,24 @@ android {
         applicationId = "io.github.flypatang.khata"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // The release version lives in gradle.properties; the release workflow checks the tag against it.
+        versionCode = providers.gradleProperty("khata.versionCode").get().toInt()
+        versionName = providers.gradleProperty("khata.versionName").get()
+    }
+
+    // The release key never lives in the repository. Signing is configured only when the
+    // environment names a keystore; without it `assembleRelease` produces an unsigned APK.
+    val keystorePath = providers.environmentVariable("KHATA_KEYSTORE").orNull
+    signingConfigs {
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = providers.environmentVariable("KHATA_KEYSTORE_PASSWORD").get()
+                keyAlias = providers.environmentVariable("KHATA_KEY_ALIAS").orElse("khata").get()
+                keyPassword = providers.environmentVariable("KHATA_KEY_PASSWORD")
+                    .orElse(providers.environmentVariable("KHATA_KEYSTORE_PASSWORD")).get()
+            }
+        }
     }
 
     buildTypes {
@@ -23,6 +39,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {

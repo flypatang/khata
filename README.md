@@ -34,13 +34,21 @@ Two things to know:
 
 ## Install
 
-Every push builds a debug APK: open the latest run under **Actions** on GitHub and download the
-`khata-debug-apk` artifact. Or build it yourself:
+Download the latest `khata-VERSION.apk` from the
+[Releases page](https://github.com/flypatang/khata/releases/latest) and open it on your phone
+(Android 8.0 or newer; you will be asked to allow installing from your browser or file manager).
+Releases are signed with a key that never leaves the maintainer's machine; see
+[RELEASING.md](RELEASING.md) for the certificate digest and how to check a download.
+
+To build it yourself:
 
 ```sh
 ./gradlew :app:assembleDebug        # needs JDK 21 and the Android SDK (API 37.2)
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
+
+A debug build and a release are signed with different keys, so one cannot be installed over the
+other: uninstall first (back up before you do).
 
 ## Backups
 
